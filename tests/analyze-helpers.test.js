@@ -710,3 +710,25 @@ test('extractFirstJsonObject ignores text after the JSON answer', () => {
   assert.equal(c.json, '{"a":1'); assert.throws(() => JSON.parse(c.json));
   assert.equal(ah2.extractFirstJsonObject('no json').json, 'no json');
 });
+
+test('blind read: facts only, no gate words or rules; reply parsing', () => {
+  const ah2 = require('../analyze-helpers.js');
+  const msg = ah2.blindReadMessage({
+    ticker: 'MU', today: 'Monday, Nov 30, 2026',
+    market: { spy: '-2.65%', qqq: '-4.08%', btc: '?' }, price: 568.5, rangePosition: 81, week52hi: 620, week52lo: 300, beta: 1.4,
+    change14: -12.3, change60: -30.1, news: { headline: 'Micron beats', ageLabel: '2h ago' },
+    filingCategories: ['dilution'], carryover: null,
+  });
+  assert.match(msg, /SPY -2.65%, QQQ -4.08%/);
+  assert.doesNotMatch(msg, /BTC/);
+  assert.match(msg, /14 sessions: -12.3%; last 60 sessions: -30.1%/);
+  assert.match(msg, /mention: dilution/);
+  for (const t of [msg, ah2.BLIND_SYSTEM_PROMPT]) assert.doesNotMatch(t, /gate|GREEN|YELLOW|\bRED\b|forceDown|forces DOWN|CRF/i);
+  const rel = ah2.blindReadMessage({ ticker: 'DRAM', today: 'x', market: {}, news: { headline: 'Micron up', via: 'MU' } });
+  assert.match(rel, /about MU, a related company, not DRAM/);
+  assert.deepEqual(ah2.parseBlindRead('{"verdict":"up","sizing":"half","reason":"r"} trailing'), { verdict: 'UP', sizing: 'HALF', reason: 'r' });
+  assert.equal(ah2.parseBlindRead('{"verdict":"FLAT","sizing":"HALF"}').sizing, 'NONE');
+  assert.equal(ah2.parseBlindRead('{"verdict":"DOWN","sizing":"FULL"}').sizing, 'QUARTER');
+  assert.equal(ah2.parseBlindRead('{"verdict":"SIDEWAYS"}'), null);
+  assert.equal(ah2.parseBlindRead('nope'), null);
+});

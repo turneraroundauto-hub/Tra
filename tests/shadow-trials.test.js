@@ -11,7 +11,7 @@ const snap = (o) => Object.assign({
 }, o || {});
 
 test('S-1 exports every trial', () => {
-  assert.equal(st.TRIALS_VERSION, 'S-1');
+  assert.equal(st.TRIALS_VERSION, 'S-2');
   const t = st.computeTrials(snap());
   assert.deepEqual(Object.keys(t).sort(), [...st.TRIAL_NAMES].sort());
 });
@@ -55,4 +55,16 @@ test('options_lean band and ma50_proxy_day agreement', () => {
 test('missing AI read -> AI trials null', () => {
   const t = st.computeTrials(snap({ aiRaw: null }));
   assert.equal(t.ai_alone, null); assert.equal(t.no_market_rules, null);
+});
+
+test('S-2 blind trials: blind read alone and blind core through dayCall; S-1 trials unchanged', () => {
+  const base = st.computeTrials(snap());
+  const t = st.computeTrials(snap({ aiBlind: { verdict: 'UP', sizing: 'HALF' } }));
+  for (const k of ['live', 'no_market_rules', 'ai_alone', 'bars_alone', 'rules_plus_bars', 'options_lean', 'ma50_proxy_day']) assert.deepEqual(t[k], base[k]);
+  assert.deepEqual(t.blind_ai_alone, { verdict: 'UP', sizing: 'HALF' });
+  assert.deepEqual(t.blind_core, { verdict: 'UP', sizing: 'HALF' });
+  // price against -> FLAT, same as live's price check
+  assert.equal(st.computeTrials(snap({ aiBlind: { verdict: 'UP', sizing: 'HALF' }, v2Low: { UP: true } })).blind_core.verdict, 'FLAT');
+  // no blind read -> both null, never a guess
+  assert.equal(base.blind_ai_alone, null); assert.equal(base.blind_core, null);
 });

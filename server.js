@@ -8042,9 +8042,31 @@ Return only single-line minified JSON.
         } catch (e) { /* shadow only */ }
       }
       if (shadowRun) {
+        // Shadow trial S-2: one extra AI call, same facts, no framework rules
+        // and no gate colors (ah.BLIND_SYSTEM_PROMPT). Fails safe to null.
+        const aiBlind = await runBlindRead(apiKey, {
+          ticker: ticker.toUpperCase(),
+          today: new Date().toLocaleDateString("en-US", { weekday: "long", month: "short", day: "numeric", year: "numeric", timeZone: "America/New_York" }),
+          market: { spy: sectorContext?.spy, qqq: sectorContext?.qqq, iwm: sectorContext?.iwm, soxx: sectorContext?.soxx, xbi: sectorContext?.xbi,
+            ibb: sectorContext?.ibb, tsm: sectorContext?.tsm, msft: sectorContext?.msft, gld: sectorContext?.gld, uso: sectorContext?.uso, btc: sectorContext?.btc },
+          price: typeof metricsData?.price === "number" ? metricsData.price : null,
+          rangePosition: typeof metricsData?.rangePosition === "number" ? metricsData.rangePosition : null,
+          week52hi: typeof metricsData?.week52hi === "number" ? metricsData.week52hi : null,
+          week52lo: typeof metricsData?.week52lo === "number" ? metricsData.week52lo : null,
+          beta: metricsData?.beta ?? null,
+          change14: typeof gate1Result.change14 === "number" ? gate1Result.change14 : null,
+          change60: typeof gate1Result.change60 === "number" ? gate1Result.change60 : null,
+          news: newsData && newsData.headline && newsData.ageHours <= MAX_NEWS_AGE_HOURS
+            ? { headline: newsData.headline, ageLabel: newsData.ageLabel || null,
+                via: newsData.basis === "related" ? (newsData.via || null) : null,
+                sector: newsData.basis === "sector" ? (newsData.sector || "market") : null }
+            : null,
+          filingCategories: Array.isArray(preGateResult.categories) ? preGateResult.categories : null,
+          carryover: carryoverDecayLabel() && weeklyCarryoverData ? { mondayDate: weeklyCarryoverData.mondayDate, reactionPct: weeklyCarryoverData.reactionPct } : null,
+        });
         // Shadow DAY trials: hand the runner the snapshot; write nothing.
         return res.json({ ...result, shadow: {
-          aiRaw, aiAfterRules: { verdict: modelLongVerdict, sizing: earningsBlocked ? sizingBeforeEarnings : modelLongSizing },
+          aiRaw, aiBlind, aiAfterRules: { verdict: modelLongVerdict, sizing: earningsBlocked ? sizingBeforeEarnings : modelLongSizing },
           override: overrideFired, inputs: logInputs, dayOpts: dayOptsLog,
         } });
       }
@@ -8583,6 +8605,29 @@ async function shadowLoopback(path, body) {
   const data = await r.json().catch(() => null);
   return { ok: r.ok, status: r.status, data };
 }
+// Shadow trial S-2: the AI's read with no framework rules and no gate colors.
+// Same model and temperature as /analyze; only the prompt differs. Null on
+// any failure, so the S-1 trials still record.
+async function runBlindRead(apiKey, facts) {
+  if (!apiKey) return null;
+  try {
+    const r = await fetchWithTimeout("https://api.anthropic.com/v1/messages", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-api-key": apiKey, "anthropic-version": "2023-06-01" },
+      body: JSON.stringify({
+        model: CLAUDE_MODEL_ANALYZE, max_tokens: 200, temperature: 0,
+        system: ah.BLIND_SYSTEM_PROMPT,
+        messages: [{ role: "user", content: ah.blindReadMessage(facts) }],
+      }),
+    }, 20000);
+    if (!r.ok) { console.error(`[SHADOW] blind read ${facts.ticker}: Anthropic ${r.status}`); return null; }
+    const data = await r.json();
+    logClaudeUsage(`blind ${facts.ticker}`, data.usage);
+    const call = ah.parseBlindRead(data.content?.[0]?.text || "");
+    if (!call) console.error(`[SHADOW] blind read ${facts.ticker}: unusable reply: ${(data.content?.[0]?.text || "").slice(0, 200)}`);
+    return call ? Object.assign(call, { version: ah.BLIND_PROMPT_VERSION }) : null;
+  } catch (e) { console.error(`[SHADOW] blind read ${facts.ticker}:`, e.message); return null; }
+}
 // One ticker: real analysis in shadow, then every trial from that snapshot.
 async function shadowAnalyzeOne(T, market) {
   const tk = await shadowLoopback(`/ticker/${encodeURIComponent(T)}`);
@@ -8602,6 +8647,7 @@ async function shadowAnalyzeOne(T, market) {
   const snapshot = {
     liveDay: { verdict: win.day.verdict, sizing: win.day.sizing },
     aiRaw: sh.aiRaw && sh.aiRaw.verdict ? { verdict: sh.aiRaw.verdict, sizing: sh.aiRaw.sizing || "NONE" } : null,
+    aiBlind: sh.aiBlind && sh.aiBlind.verdict ? { verdict: sh.aiBlind.verdict, sizing: sh.aiBlind.sizing } : null,
     ruleFired: SHADOW_RULE_OVERRIDES.has(sh.override),
     barsDir: g3 === "GREEN" ? 1 : g3 === "RED" ? -1 : g3 === "YELLOW" ? 0 : null,
     v2Low: sh.dayOpts && sh.dayOpts.v2Low ? sh.dayOpts.v2Low : null,
@@ -8612,6 +8658,7 @@ async function shadowAnalyzeOne(T, market) {
   };
   return {
     snapshot: Object.assign({}, snapshot, { override: sh.override || null, aiAfterRules: sh.aiAfterRules,
+      blind_reason: sh.aiBlind ? sh.aiBlind.reason || null : null, blind_version: sh.aiBlind ? sh.aiBlind.version || null : null,
       long: { verdict: res.verdict, sizing: res.sizing }, gates: ah.gatesForLog(res.gates || {}, { g3Read: true }),
       g3_note: win.gate3 ? win.gate3.note : null, day_note: win.day.note || null }),
     trials: st.computeTrials(snapshot), readAt: win.asOf, entry: win.dayEntryPrice,

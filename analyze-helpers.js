@@ -1019,7 +1019,70 @@ function extractFirstJsonObject(text) {
     }
     return { json: s.trim(), trailing: "" };
 }
+// ── BLIND READ (shadow trial S-2, Nov 30, 2026) ────────────────────
+// The AI's direction call with NO framework rules and NO gate colors: the
+// same public facts the live call sees (market moves, the stock's own
+// trend/range numbers, news, filing flags), but nothing that tells it what
+// to conclude. Mr. T: test the DAY core without the market rules, where the
+// AI isn't told the rules either. Shadow only; never reaches a live call.
+const BLIND_PROMPT_VERSION = 'B-1';
+const BLIND_SYSTEM_PROMPT = [
+    "You are a stock analyst. Using only the facts given, call the stock's likely direction over the next few trading sessions.",
+    "Answer UP, DOWN or FLAT. FLAT means you expect no meaningful move either way.",
+    "Size the call by how sure you are: HALF (strong case), QUARTER (some case), NONE (FLAT or very weak case).",
+    "Weigh the facts yourself. There is no checklist and no fixed rule; nothing here forces an answer.",
+    'Return only single-line minified JSON: {"verdict":"UP|DOWN|FLAT","sizing":"HALF|QUARTER|NONE","reason":"one sentence"}',
+].join("\n");
+function fmtNum(v, suffix) {
+    return typeof v === 'number' && isFinite(v) ? `${Math.round(v * 100) / 100}${suffix || ''}` : 'unknown';
+}
+function blindReadMessage(f) {
+    const mk = Object.entries(f.market || {}).filter(([, v]) => v && v !== '?').map(([k, v]) => `${k.toUpperCase()} ${v}`).join(', ') || 'unknown';
+    let news = 'No company news in the last 14 days.';
+    if (f.news && f.news.headline) {
+        const about = f.news.via ? ` (this article is about ${f.news.via}, a related company, not ${f.ticker})`
+            : f.news.sector ? ` (general ${f.news.sector} sector news, not about ${f.ticker})` : '';
+        news = `Latest news (${f.news.ageLabel || 'recent'}): "${f.news.headline}"${about}`;
+    }
+    const filings = f.filingCategories && f.filingCategories.length
+        ? `Recent SEC filings mention: ${f.filingCategories.join(', ')}.` : 'Recent SEC filings: nothing notable found.';
+    const carry = f.carryover && typeof f.carryover.reactionPct === 'number'
+        ? `Monday ${f.carryover.mondayDate || ''} reaction to the prior Friday: ${f.carryover.reactionPct > 0 ? '+' : ''}${f.carryover.reactionPct}%.` : '';
+    return [
+        `Stock: ${f.ticker}`,
+        `Today: ${f.today}`,
+        `Market moves today: ${mk}`,
+        `Price: ${fmtNum(f.price)}; 52-week range ${fmtNum(f.week52lo)} to ${fmtNum(f.week52hi)} (position ${fmtNum(f.rangePosition, '%')}); beta ${f.beta == null ? 'unknown' : f.beta}`,
+        `Change over the last 14 sessions: ${fmtNum(f.change14, '%')}; last 60 sessions: ${fmtNum(f.change60, '%')}`,
+        news,
+        filings,
+        carry,
+    ].filter(Boolean).join('\n');
+}
+// Normalize the blind reply; null when it isn't a usable call.
+function parseBlindRead(text) {
+    try {
+        const { json } = extractFirstJsonObject(String(text || '').replace(/```json|```/g, '').trim());
+        const p = JSON.parse(json);
+        const v = String(p.verdict || '').toUpperCase();
+        if (v !== 'UP' && v !== 'DOWN' && v !== 'FLAT')
+            return null;
+        let z = String(p.sizing || '').toUpperCase();
+        if (['HALF', 'QUARTER', 'NONE'].indexOf(z) < 0)
+            z = v === 'FLAT' ? 'NONE' : 'QUARTER';
+        if (v === 'FLAT')
+            z = 'NONE';
+        return { verdict: v, sizing: z, reason: String(p.reason || '').slice(0, 300) };
+    }
+    catch (e) {
+        return null;
+    }
+}
 module.exports = {
+    BLIND_PROMPT_VERSION: BLIND_PROMPT_VERSION,
+    BLIND_SYSTEM_PROMPT: BLIND_SYSTEM_PROMPT,
+    blindReadMessage: blindReadMessage,
+    parseBlindRead: parseBlindRead,
     extractFirstJsonObject: extractFirstJsonObject,
     etOffsetIso: etOffsetIso,
     sessionOpenIso: sessionOpenIso,

@@ -8648,6 +8648,8 @@ async function shadowAnalyzeOne(T, market) {
     liveDay: { verdict: win.day.verdict, sizing: win.day.sizing },
     aiRaw: sh.aiRaw && sh.aiRaw.verdict ? { verdict: sh.aiRaw.verdict, sizing: sh.aiRaw.sizing || "NONE" } : null,
     aiBlind: sh.aiBlind && sh.aiBlind.verdict ? { verdict: sh.aiBlind.verdict, sizing: sh.aiBlind.sizing } : null,
+    g0Red: !!(res.gates && res.gates.sector && res.gates.sector.status === "RED"),
+    g1Breakdown: !!(sh.inputs && sh.inputs.g1 && sh.inputs.g1.force_down),
     ruleFired: SHADOW_RULE_OVERRIDES.has(sh.override),
     barsDir: g3 === "GREEN" ? 1 : g3 === "RED" ? -1 : g3 === "YELLOW" ? 0 : null,
     v2Low: sh.dayOpts && sh.dayOpts.v2Low ? sh.dayOpts.v2Low : null,

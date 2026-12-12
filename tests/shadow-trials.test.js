@@ -17,8 +17,10 @@ test('S-3 exports exactly the kept trials plus the switch', () => {
   for (const gone of ['no_market_rules', 'bars_alone', 'rules_plus_bars', 'options_lean']) assert.equal(gone in t, false);
 });
 
-test('live and ai_alone are copied as is', () => {
-  const t = st.computeTrials(snap());
+test('live, live_long and ai_alone are copied as is', () => {
+  const t = st.computeTrials(snap({ liveLong: { verdict: 'UP', sizing: 'QUARTER' } }));
+  assert.deepEqual(t.live_long, { verdict: 'UP', sizing: 'QUARTER' });
+  assert.equal(st.computeTrials(snap()).live_long, null);
   assert.deepEqual(t.live, { verdict: 'DOWN', sizing: 'NONE' });
   assert.deepEqual(t.ai_alone, { verdict: 'UP', sizing: 'HALF' });
 });

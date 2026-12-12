@@ -16,7 +16,9 @@
  * rules_plus_bars and options_lean (44-50% on 95-236 UP/DOWN calls, Nov 30 -
  * Dec 11) and adds `switch`: one situation check picks which read leads,
  * instead of every gate holding a veto. The kept trials are unchanged. Any
- * change to a trial = a new version, and the comparison restarts.
+ * change to a trial = a new version, and the comparison restarts. From S-3
+ * every trial is also graded on the LONG rule (server.js gradeShadowLong,
+ * patch34), so one row shows each call's DAY and LONG grade.
  *
  * Same CommonJS rule as gate3-window.ts: no import/export statements.
  */
@@ -30,6 +32,7 @@ const TRIALS_VERSION = 'S-3';
 type Call = { verdict: string; sizing: string };
 type Snapshot = {
   liveDay: Call | null;               // the DAY call live D-2/D-3 made from this snapshot
+  liveLong?: Call | null;             // S-3: the LONG call live shipped from this snapshot (A-1 algorithm)
   aiRaw: Call | null;                 // the AI's own read, before any server market rule
   aiBlind?: Call | null;              // S-2: the AI's read with no rules and no gate colors in its prompt
   g0Red?: boolean | null;             // S-3: Gate 0 RED (SPY and QQQ both down >1%)
@@ -68,6 +71,8 @@ function computeTrials(s: Snapshot): Record<string, (Call & { source?: string })
   const out: Record<string, (Call & { source?: string }) | null> = {};
   // 1. Live D-2/D-3 exactly as shipped (the baseline).
   out.live = s.liveDay ? { verdict: s.liveDay.verdict, sizing: s.liveDay.sizing } : null;
+  // 1b. Live LONG (A-1) as shipped, so DAY and LONG grades of every trial read side by side.
+  out.live_long = s.liveLong ? { verdict: s.liveLong.verdict, sizing: s.liveLong.sizing } : null;
   // 2. The AI's read inside the framework, before the server's rules (reference: the switch's framework source).
   out.ai_alone = s.aiRaw ? { verdict: s.aiRaw.verdict, sizing: s.aiRaw.sizing } : null;
   // 3. 50-day + sector proxy + day so far, all three agreeing.
@@ -89,7 +94,7 @@ function computeTrials(s: Snapshot): Record<string, (Call & { source?: string })
   return out;
 }
 
-const TRIAL_NAMES = ['live', 'ai_alone', 'ma50_proxy_day', 'blind_ai_alone', 'blind_core', 'switch'];
+const TRIAL_NAMES = ['live', 'live_long', 'ai_alone', 'ma50_proxy_day', 'blind_ai_alone', 'blind_core', 'switch'];
 
 module.exports = {
   TRIALS_VERSION: TRIALS_VERSION,

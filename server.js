@@ -4888,6 +4888,7 @@ async function runVerdictGradingSweep() {
     if (dayRecovered) console.log(`Day call backfill: ${dayRecovered} DAY read(s) attached from day_refinement_jobs.`);
     const dayCallCount = await gradeUntilCaughtUp(gradeDayCallRows);
     await gradeShadowTrials().catch(e => console.error("gradeShadowTrials:", e.message));
+    await gradeShadowLong().catch(e => console.error("gradeShadowLong:", e.message));
     if (primaryCount || secondaryCount || horizonCount || dayCount || longCount || dayCallCount) {
       console.log(`Verdict grading sweep: ${primaryCount} primary, ${secondaryCount} secondary, ${horizonCount} horizon, ${dayCount} day, ${longCount} long, ${dayCallCount} DAY-call row(s) graded.`);
     }
@@ -8646,6 +8647,7 @@ async function shadowAnalyzeOne(T, market) {
   const g3 = win.gate3 && win.gate3.status;
   const snapshot = {
     liveDay: { verdict: win.day.verdict, sizing: win.day.sizing },
+    liveLong: res.verdict ? { verdict: res.verdict, sizing: res.sizing || "NONE" } : null,
     aiRaw: sh.aiRaw && sh.aiRaw.verdict ? { verdict: sh.aiRaw.verdict, sizing: sh.aiRaw.sizing || "NONE" } : null,
     aiBlind: sh.aiBlind && sh.aiBlind.verdict ? { verdict: sh.aiBlind.verdict, sizing: sh.aiBlind.sizing } : null,
     g0Red: !!(res.gates && res.gates.sector && res.gates.sector.status === "RED"),
@@ -8688,8 +8690,10 @@ async function runShadowSlot(dateET, slot) {
     }
     if (out.error) { failed.push(`${T}: ${out.error}`); continue; }
     const due = horizonTargetFor(new Date(out.readAt), 0).dueAt.toISOString();
+    const l5 = horizonTargetFor(new Date(out.readAt), 5), l14 = horizonTargetFor(new Date(out.readAt), 14);
     const { error: insErr } = await supabase.from("shadow_day_trials").insert({
       run_date: dateET, slot, ticker: T, read_at: out.readAt, entry_price: out.entry, due_at: due,
+      long5_target_date: l5.targetDate, long14_target_date: l14.targetDate, long14_due_at: l14.dueAt.toISOString(),
       version: st.TRIALS_VERSION, snapshot: out.snapshot, trials: out.trials,
     });
     if (insErr) failed.push(`${T}: insert ${insErr.message}`); else ok++;
@@ -8750,6 +8754,63 @@ async function gradeShadowTrials() {
     if (upErr) console.error("gradeShadowTrials update:", upErr.message); else graded++;
   }
   if (graded) console.log(`[SHADOW] graded ${graded} shadow run(s).`);
+  return graded;
+}
+
+// Every shadow trial is also graded on the LONG rule (patch34, Dec 12, 2026),
+// so each trial's call reads DAY and LONG on the same row. Same 5+14 rule as
+// verdict_log (ah.gradeLongCall), from the run's entry price. live_long (the
+// shipped LONG call, snapshot.long) is graded too, on rows from before it
+// was a trial as well.
+async function backfillShadowLongTargets() {
+  const { data: rows, error } = await supabase.from("shadow_day_trials")
+    .select("id, read_at").is("long14_due_at", null).not("read_at", "is", null).limit(200);
+  if (error) { console.error("backfillShadowLongTargets query:", error.message); return 0; }
+  let n = 0;
+  for (const r of rows || []) {
+    const at = new Date(r.read_at);
+    const l5 = horizonTargetFor(at, 5), l14 = horizonTargetFor(at, 14);
+    const { error: e } = await supabase.from("shadow_day_trials").update({
+      long5_target_date: l5.targetDate, long14_target_date: l14.targetDate, long14_due_at: l14.dueAt.toISOString(),
+    }).eq("id", r.id);
+    if (e) { console.error("backfillShadowLongTargets update:", e.message); break; }
+    n++;
+  }
+  return n;
+}
+async function gradeShadowLong() {
+  if (!supabase) return 0;
+  await backfillShadowLongTargets();
+  const now = Date.now();
+  const { data: due, error } = await supabase.from("shadow_day_trials")
+    .select("id, ticker, run_date, entry_price, long5_target_date, long14_target_date, long14_due_at, trials, long:snapshot->long")
+    .is("long_graded_at", null).not("long14_due_at", "is", null).lte("long14_due_at", new Date(now).toISOString())
+    .order("long14_due_at", { ascending: true }).limit(60);
+  if (error) { console.error("gradeShadowLong query:", error.message); return 0; }
+  let graded = 0;
+  for (const row of due || []) {
+    const entry = Number(row.entry_price);
+    const c5 = entry > 0 ? await fetchSessionClose(row.ticker, row.long5_target_date) : null;
+    const c14 = c5 == null ? null : await fetchSessionClose(row.ticker, row.long14_target_date);
+    if (c5 == null || c14 == null) {
+      if (!(entry > 0) || now - new Date(row.long14_due_at).getTime() > HORIZON_GIVE_UP_AFTER_MS) {
+        await supabase.from("shadow_day_trials").update({ long_graded_at: new Date().toISOString() }).eq("id", row.id);
+      }
+      continue;
+    }
+    const r5 = (c5 - entry) / entry * 100, r14 = (c14 - entry) / entry * 100;
+    const calls = Object.assign({}, row.trials || {});
+    if (!calls.live_long && row.long && row.long.verdict) calls.live_long = { verdict: row.long.verdict, sizing: row.long.sizing };
+    const needsBand = Object.values(calls).some(c => c && c.verdict !== "UP" && c.verdict !== "DOWN");
+    const normal = needsBand ? await fetchNormalDailyMovePct(row.ticker, row.run_date) : null;
+    const longGrades = {};
+    for (const [name, call] of Object.entries(calls)) longGrades[name] = call && call.verdict ? ah.gradeLongCall(call.verdict, r5, r14, normal) : null;
+    const { error: upErr } = await supabase.from("shadow_day_trials").update({
+      long_return5_pct: r5, long_return14_pct: r14, long_grades: longGrades, long_graded_at: new Date().toISOString(),
+    }).eq("id", row.id);
+    if (upErr) console.error("gradeShadowLong update:", upErr.message); else graded++;
+  }
+  if (graded) console.log(`[SHADOW] LONG-graded ${graded} shadow run(s).`);
   return graded;
 }
 

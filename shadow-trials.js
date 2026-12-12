@@ -26,6 +26,8 @@ function computeTrials(s) {
     const out = {};
     // 1. Live D-2/D-3 exactly as shipped (the baseline).
     out.live = s.liveDay ? { verdict: s.liveDay.verdict, sizing: s.liveDay.sizing } : null;
+    // 1b. Live LONG (A-1) as shipped, so DAY and LONG grades of every trial read side by side.
+    out.live_long = s.liveLong ? { verdict: s.liveLong.verdict, sizing: s.liveLong.sizing } : null;
     // 2. The AI's read inside the framework, before the server's rules (reference: the switch's framework source).
     out.ai_alone = s.aiRaw ? { verdict: s.aiRaw.verdict, sizing: s.aiRaw.sizing } : null;
     // 3. 50-day + sector proxy + day so far, all three agreeing.
@@ -47,7 +49,7 @@ function computeTrials(s) {
     out.switch = switchCall(s);
     return out;
 }
-const TRIAL_NAMES = ['live', 'ai_alone', 'ma50_proxy_day', 'blind_ai_alone', 'blind_core', 'switch'];
+const TRIAL_NAMES = ['live', 'live_long', 'ai_alone', 'ma50_proxy_day', 'blind_ai_alone', 'blind_core', 'switch'];
 module.exports = {
     TRIALS_VERSION: TRIALS_VERSION,
     TRIAL_NAMES: TRIAL_NAMES,

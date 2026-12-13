@@ -2,22 +2,48 @@
 const g3wS = require('./gate3-window');
 const TRIALS_VERSION = 'S-3';
 const FLAT = { verdict: 'FLAT', sizing: 'NONE' };
-// S-3 switch: one situation check picks which read leads the call; the
-// other gates stay evidence and never veto. From the Nov 30 - Dec 11 shadow
-// runs (in-sample, 10 trading days): market down -> the framework read, which
-// follows Gate 0 (70% vs 59% blind); stock in a Gate 1 breakdown -> the blind
-// read, which may call a bounce (58% vs 47%); otherwise -> the framework read
-// (57% vs 51%). null when the chosen read is missing; never a fallback guess.
+// Two-sided cutoffs: each is the framework's own down-side cutoff, mirrored
+// up, so the switch reacts to a strong move either way (Mr. T, Dec 13: "I
+// don't want this to have direction bias").
+const SWITCH_MARKET_PCT = 1; // Gate 0 RED: SPY and QQQ both down more than 1%
+const SWITCH_TREND_PCT = 25; // Gate 1 breakdown: down more than 25% over 60 sessions
+const isNum = (v) => typeof v === 'number' && isFinite(v);
+// +1 strong market up, -1 strong market down, 0 otherwise.
+function marketMove(s) {
+    const p = s.pattern;
+    if (p && isNum(p.spy) && isNum(p.qqq)) {
+        if (p.spy <= -SWITCH_MARKET_PCT && p.qqq <= -SWITCH_MARKET_PCT)
+            return -1;
+        if (p.spy >= SWITCH_MARKET_PCT && p.qqq >= SWITCH_MARKET_PCT)
+            return 1;
+        return 0;
+    }
+    return s.g0Red ? -1 : 0; // rows without pattern numbers (before this change)
+}
+// +1 strong 60-session run-up, -1 breakdown, 0 otherwise.
+function stockTrend(s) {
+    const p = s.pattern;
+    if (p && isNum(p.c60)) {
+        if (p.c60 < -SWITCH_TREND_PCT)
+            return -1;
+        if (p.c60 > SWITCH_TREND_PCT)
+            return 1;
+        return 0;
+    }
+    return s.g1Breakdown ? -1 : 0;
+}
 function switchSource(s) {
-    if (s.g0Red)
-        return 'market';
-    if (s.g1Breakdown)
-        return 'stock';
+    const m = marketMove(s);
+    if (m !== 0)
+        return m > 0 ? 'market_up' : 'market_down';
+    const t = stockTrend(s);
+    if (t !== 0)
+        return t > 0 ? 'stock_up' : 'stock_down';
     return 'framework';
 }
 function switchCall(s) {
     const source = switchSource(s);
-    const read = source === 'stock' ? s.aiBlind : s.aiRaw;
+    const read = source === 'stock_up' || source === 'stock_down' ? s.aiBlind : s.aiRaw;
     return read ? { verdict: read.verdict, sizing: read.sizing, source: source } : null;
 }
 // Every trial's DAY call. null = the trial couldn't read (missing input).
@@ -56,4 +82,8 @@ module.exports = {
     computeTrials: computeTrials,
     switchSource: switchSource,
     switchCall: switchCall,
+    marketMove: marketMove,
+    stockTrend: stockTrend,
+    SWITCH_MARKET_PCT: SWITCH_MARKET_PCT,
+    SWITCH_TREND_PCT: SWITCH_TREND_PCT,
 };

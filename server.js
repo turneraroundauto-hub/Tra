@@ -8629,6 +8629,19 @@ async function runBlindRead(apiKey, facts) {
     return call ? Object.assign(call, { version: ah.BLIND_PROMPT_VERSION }) : null;
   } catch (e) { console.error(`[SHADOW] blind read ${facts.ticker}:`, e.message); return null; }
 }
+// S-3 switch inputs: signed % numbers the analysis already fetched (no new
+// calls), so a strong move up is as visible as a strong move down.
+function shadowPattern(market, inputs) {
+  const n = (v) => (typeof v === "number" && isFinite(v) ? Math.round(v * 100) / 100 : null);
+  const mp = (k) => (market && market[k] ? n(market[k].pct) : null);
+  const g1 = (inputs && inputs.g1) || {}, g2 = (inputs && inputs.g2) || {}, g5 = (inputs && inputs.g5) || {};
+  return {
+    spy: mp("spy"), qqq: mp("qqq"),
+    c14: n(g1.change14), c60: n(g1.change60),
+    tickerDay: n(g5.ticker_pct), proxyDay: n(g5.proxy_pct),
+    proxy: Array.isArray(g2.proxy_symbols) && g2.proxy_symbols.length ? g2.proxy_symbols.join("+") : null,
+  };
+}
 // One ticker: real analysis in shadow, then every trial from that snapshot.
 async function shadowAnalyzeOne(T, market) {
   const tk = await shadowLoopback(`/ticker/${encodeURIComponent(T)}`);
@@ -8652,6 +8665,7 @@ async function shadowAnalyzeOne(T, market) {
     aiBlind: sh.aiBlind && sh.aiBlind.verdict ? { verdict: sh.aiBlind.verdict, sizing: sh.aiBlind.sizing } : null,
     g0Red: !!(res.gates && res.gates.sector && res.gates.sector.status === "RED"),
     g1Breakdown: !!(sh.inputs && sh.inputs.g1 && sh.inputs.g1.force_down),
+    pattern: shadowPattern(market, sh.inputs),
     ruleFired: SHADOW_RULE_OVERRIDES.has(sh.override),
     barsDir: g3 === "GREEN" ? 1 : g3 === "RED" ? -1 : g3 === "YELLOW" ? 0 : null,
     v2Low: sh.dayOpts && sh.dayOpts.v2Low ? sh.dayOpts.v2Low : null,

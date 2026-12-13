@@ -41,16 +41,38 @@ test('blind trials: blind read alone and blind core through dayCall', () => {
   assert.equal(none.blind_ai_alone, null); assert.equal(none.blind_core, null);
 });
 
-test('switch: market down -> framework read; breakdown -> blind read; otherwise -> framework read', () => {
+test('switch without pattern numbers (old rows): Gate 0 RED -> framework; breakdown -> blind; otherwise -> framework', () => {
   const raw = { verdict: 'DOWN', sizing: 'NONE' }, blind = { verdict: 'UP', sizing: 'QUARTER' };
-  // Gate 0 RED wins even when the stock is also in a breakdown
   assert.deepEqual(st.computeTrials(snap({ aiRaw: raw, aiBlind: blind, g0Red: true, g1Breakdown: true })).switch,
-    { verdict: 'DOWN', sizing: 'NONE', source: 'market' });
+    { verdict: 'DOWN', sizing: 'NONE', source: 'market_down' });
   assert.deepEqual(st.computeTrials(snap({ aiRaw: raw, aiBlind: blind, g0Red: false, g1Breakdown: true })).switch,
-    { verdict: 'UP', sizing: 'QUARTER', source: 'stock' });
+    { verdict: 'UP', sizing: 'QUARTER', source: 'stock_down' });
   assert.deepEqual(st.computeTrials(snap({ aiRaw: raw, aiBlind: blind })).switch,
     { verdict: 'DOWN', sizing: 'NONE', source: 'framework' });
   // the chosen read missing -> null, never a fallback
   assert.equal(st.computeTrials(snap({ aiRaw: raw, aiBlind: null, g1Breakdown: true })).switch, null);
   assert.equal(st.computeTrials(snap({ aiRaw: null, aiBlind: blind })).switch, null);
+});
+
+test('switch is two-sided: a strong move up triggers the same branch as a strong move down', () => {
+  const raw = { verdict: 'UP', sizing: 'HALF' }, blind = { verdict: 'DOWN', sizing: 'NONE' };
+  const pat = (o) => Object.assign({ spy: 0.2, qqq: 0.1, c14: 2, c60: 5, tickerDay: 0.5, proxyDay: 0.3, proxy: 'SOXX' }, o);
+  const sw = (o) => st.computeTrials(snap({ aiRaw: raw, aiBlind: blind, pattern: pat(o) })).switch;
+  // market: both beyond the mirrored 1% cutoff, either way
+  assert.equal(sw({ spy: 1.2, qqq: 1.5 }).source, 'market_up');
+  assert.equal(sw({ spy: -1.2, qqq: -1.5 }).source, 'market_down');
+  assert.equal(sw({ spy: 1.2, qqq: 0.8 }).source, 'framework');   // only one index -> not strong
+  assert.equal(sw({ spy: 1, qqq: 1 }).source, 'market_up');        // boundary counts, like Gate 0's <= -1
+  assert.equal(sw({ spy: 1.2, qqq: 1.5 }).verdict, 'UP');          // market -> framework read
+  // stock: 60-session trend beyond the mirrored 25% cutoff, either way -> blind read
+  assert.deepEqual(sw({ c60: 31 }), { verdict: 'DOWN', sizing: 'NONE', source: 'stock_up' });
+  assert.deepEqual(sw({ c60: -31 }), { verdict: 'DOWN', sizing: 'NONE', source: 'stock_down' });
+  assert.equal(sw({ c60: 25 }).source, 'framework');              // strictly beyond, like Gate 1's > 25
+  assert.equal(sw({ c60: -25 }).source, 'framework');
+  // market wins over stock
+  assert.equal(sw({ spy: 1.5, qqq: 1.5, c60: -40 }).source, 'market_up');
+  // pattern numbers present -> they decide, not the old flags
+  assert.equal(st.computeTrials(snap({ aiRaw: raw, aiBlind: blind, g0Red: true, g1Breakdown: true, pattern: pat({}) })).switch.source, 'framework');
+  // missing numbers in pattern fall back to the old flags
+  assert.equal(st.computeTrials(snap({ aiRaw: raw, aiBlind: blind, g1Breakdown: true, pattern: pat({ c60: null }) })).switch.source, 'stock_down');
 });

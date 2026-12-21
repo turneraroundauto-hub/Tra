@@ -776,3 +776,26 @@ test.describe('tradePath', () => {
     assert.equal(ah.tradePath(mkBars(2, () => 10), 0, 1, 960), null);
   });
 });
+
+test.describe('marketSession', () => {
+  const S = ah.marketSession;
+  test('weekday sessions', () => {
+    assert.equal(S(120, true, true), 'OVERNIGHT');
+    assert.equal(S(240, true, true), 'PRE-MARKET');
+    assert.equal(S(570, true, true), 'OPEN');
+    assert.equal(S(959, true, true), 'OPEN');
+    assert.equal(S(960, true, true), 'AFTER-HOURS');
+    assert.equal(S(1230, true, true), 'CLOSED'); // 8-9 PM pause
+    assert.equal(S(1260, true, true), 'OVERNIGHT');
+  });
+  test('early close', () => {
+    assert.equal(S(800, true, true, 780), 'AFTER-HOURS');
+  });
+  test('weekend and holidays', () => {
+    assert.equal(S(1290, true, false), 'CLOSED');  // Friday night
+    assert.equal(S(600, false, false), 'CLOSED');  // Saturday
+    assert.equal(S(1200, false, true), 'CLOSED');  // Sunday 8 PM
+    assert.equal(S(1260, false, true), 'OVERNIGHT'); // Sunday 9 PM
+    assert.equal(S(120, false, true), 'CLOSED');   // early hours of a holiday
+  });
+});

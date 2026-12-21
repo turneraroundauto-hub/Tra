@@ -1078,7 +1078,57 @@ function parseBlindRead(text) {
         return null;
     }
 }
+// Trade-path record (P-1, Dec 21, 2026): how the price moved after a DAY
+// call, bar by bar, next to its grade. Record only -- never changes a call
+// or a grade. Every number is the raw % move from the entry (no direction),
+// so an UP call reads it as is, a DOWN call reads it flipped, and the same
+// record serves the coin-flip baseline. `bars` are the regular-session
+// 15-min bars from the read on (the same ones the grade walks), ascending,
+// in Alpaca's {t,o,h,l,c} shape. h1/h2/h3 are the close of the 4th/8th/12th
+// bar after entry, null when the session ended first. `partial` is true
+// when the last bar doesn't reach the session close (half day / gaps).
+const TRADE_PATH_VERSION = 'P-1';
+function etHHMM(ts) {
+    return new Date(ts).toLocaleTimeString('en-US', { timeZone: 'America/New_York', hour12: false, hour: '2-digit', minute: '2-digit' });
+}
+function tradePath(bars, entry, normalPct, closeMinET, barMin) {
+    const step = barMin || 15;
+    if (!(entry > 0) || !bars || !bars.length)
+        return null;
+    const pct = (px) => Math.round((px / entry - 1) * 10000) / 100;
+    const rows = [];
+    let hi = -Infinity, lo = Infinity, hiAt = null, loAt = null;
+    for (const b of bars) {
+        const c = pct(Number(b.c)), h = pct(Number(b.h)), l = pct(Number(b.l));
+        rows.push([c, h, l]);
+        if (h > hi) {
+            hi = h;
+            hiAt = etHHMM(b.t);
+        }
+        if (l < lo) {
+            lo = l;
+            loAt = etHHMM(b.t);
+        }
+    }
+    const at = (k) => rows.length >= k ? rows[k - 1][0] : null;
+    const last = bars[bars.length - 1];
+    const lastHHMM = etHHMM(last.t).split(':');
+    const lastEnd = Number(lastHHMM[0]) * 60 + Number(lastHHMM[1]) + step;
+    return {
+        v: TRADE_PATH_VERSION,
+        entry: entry,
+        bar_min: step,
+        normal_pct: normalPct == null ? null : Math.round(normalPct * 100) / 100,
+        first_bar_at: etHHMM(bars[0].t),
+        bars: rows,
+        hi: hi, hi_at: hiAt, lo: lo, lo_at: loAt,
+        at: { h1: at(4), h2: at(8), h3: at(12), close: rows[rows.length - 1][0] },
+        partial: lastEnd < closeMinET,
+    };
+}
 module.exports = {
+    TRADE_PATH_VERSION: TRADE_PATH_VERSION,
+    tradePath: tradePath,
     BLIND_PROMPT_VERSION: BLIND_PROMPT_VERSION,
     BLIND_SYSTEM_PROMPT: BLIND_SYSTEM_PROMPT,
     blindReadMessage: blindReadMessage,

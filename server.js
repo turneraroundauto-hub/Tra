@@ -4564,6 +4564,56 @@ async function gradeWindowRows(kind) {
 // rules as the Day window (target, MARGINAL, FLAT band scaled to the time
 // left in the session at the DAY read). One bars fetch covers both the entry
 // bar and the path to the close.
+// Regular-session close in ET minutes for a date (1:00 PM on early-close days).
+function sessionCloseMinFor(dateStr) {
+  return MARKET_EARLY_CLOSE_DAYS.has(dateStr) ? 13 * 60 : 16 * 60;
+}
+
+// One-time backfill (Dec 21, 2026): the trade-path record (ah.tradePath, P-1)
+// for DAY calls and shadow runs graded before it existed. Re-fetches each
+// row's session bars through the Alpaca throttle, TRADE_PATH_BACKFILL_BATCH
+// rows per table per sweep. A row whose bars can't be had gets
+// {v, missing:true} so it is never retried. A no-op once caught up.
+const TRADE_PATH_BACKFILL_BATCH = 50;
+async function backfillTradePaths() {
+  if (!supabase) return 0;
+  let n = 0;
+  const missing = { v: ah.TRADE_PATH_VERSION, missing: true };
+  const { data: rows, error } = await supabase.from("verdict_log")
+    .select("id, ticker, day_issued_at, day_entry_price, day_target_date, day_due_at")
+    .not("graded_at_day_call", "is", null).not("grade_day_call", "is", null).is("day_path", null)
+    .not("day_issued_at", "is", null).not("day_entry_price", "is", null)
+    .order("day_issued_at", { ascending: true }).limit(TRADE_PATH_BACKFILL_BATCH);
+  if (error) console.error("backfillTradePaths verdict_log query:", error.message);
+  for (const row of rows || []) {
+    const readMs = Date.parse(row.day_issued_at);
+    const bars = row.day_due_at ? await fetchSessionBars(row.ticker, new Date(readMs).toISOString(), new Date(row.day_due_at).toISOString()) : null;
+    const after = (bars || []).filter(b => Date.parse(b.t) >= readMs);
+    const normal = after.length ? await fetchNormalDailyMovePct(row.ticker, row.day_target_date) : null;
+    const path = after.length ? ah.tradePath(after, Number(row.day_entry_price), normal, sessionCloseMinFor(row.day_target_date)) : null;
+    const { error: e } = await supabase.from("verdict_log").update({ day_path: path || missing }).eq("id", row.id);
+    if (e) { console.error("backfillTradePaths verdict_log update:", e.message); break; }
+    n++;
+  }
+  const { data: sh, error: shErr } = await supabase.from("shadow_day_trials")
+    .select("id, ticker, run_date, read_at, entry_price, due_at, normal_move_pct")
+    .not("graded_at", "is", null).not("return_pct", "is", null).is("path", null)
+    .order("read_at", { ascending: true }).limit(TRADE_PATH_BACKFILL_BATCH);
+  if (shErr) console.error("backfillTradePaths shadow query:", shErr.message);
+  for (const row of sh || []) {
+    const readMs = Date.parse(row.read_at);
+    const bars = await fetchSessionBars(row.ticker, new Date(readMs).toISOString(), row.due_at);
+    const after = (bars || []).filter(b => Date.parse(b.t) >= readMs);
+    const normal = row.normal_move_pct != null ? Number(row.normal_move_pct) : null;
+    const path = after.length ? ah.tradePath(after, Number(row.entry_price), normal, sessionCloseMinFor(row.run_date)) : null;
+    const { error: e } = await supabase.from("shadow_day_trials").update({ path: path || missing }).eq("id", row.id);
+    if (e) { console.error("backfillTradePaths shadow update:", e.message); break; }
+    n++;
+  }
+  if (n) console.log(`[PATH] trade-path backfill: ${n} row(s).`);
+  return n;
+}
+
 async function gradeDayCallRows() {
   const w = GRADE_WINDOWS.day;
   const now = Date.now();
@@ -4603,8 +4653,11 @@ async function gradeDayCallRows() {
       const normal = await fetchNormalDailyMovePct(row.ticker, row.day_target_date);
       grade = classifyFlatReturn(r, normal == null ? null : normal * flatScaleFor(row.day_issued_at, 0, w.flatScale));
     }
+    const pathNormal = await fetchNormalDailyMovePct(row.ticker, row.day_target_date);
+    const dayPath = ah.tradePath(bars.filter(b => Date.parse(b.t) >= readMs), entry, pathNormal, sessionCloseMinFor(row.day_target_date));
     await supabase.from("verdict_log").update({
       day_entry_price: entry, return_day_call_pct: r, grade_day_call: grade, graded_at_day_call: new Date().toISOString(),
+      day_path: dayPath,
     }).eq("id", row.id);
     graded++;
   }
@@ -4889,6 +4942,7 @@ async function runVerdictGradingSweep() {
     const dayCallCount = await gradeUntilCaughtUp(gradeDayCallRows);
     await gradeShadowTrials().catch(e => console.error("gradeShadowTrials:", e.message));
     await gradeShadowLong().catch(e => console.error("gradeShadowLong:", e.message));
+    await backfillTradePaths().catch(e => console.error("backfillTradePaths:", e.message));
     if (primaryCount || secondaryCount || horizonCount || dayCount || longCount || dayCallCount) {
       console.log(`Verdict grading sweep: ${primaryCount} primary, ${secondaryCount} secondary, ${horizonCount} horizon, ${dayCount} day, ${longCount} long, ${dayCallCount} DAY-call row(s) graded.`);
     }
@@ -8764,6 +8818,7 @@ async function gradeShadowTrials() {
     }
     const { error: upErr } = await supabase.from("shadow_day_trials").update({
       close_price: close, return_pct: r, normal_move_pct: normal, grades, graded_at: new Date().toISOString(),
+      path: ah.tradePath(after, entry, normal, sessionCloseMinFor(row.run_date)),
     }).eq("id", row.id);
     if (upErr) console.error("gradeShadowTrials update:", upErr.message); else graded++;
   }

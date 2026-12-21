@@ -538,6 +538,22 @@ function isMarketOpenAt(when) {
   return mins >= 570 && mins < closeMins; // 9:30am–close ET
 }
 
+// Named trading session for display (OVERNIGHT / PRE-MARKET / OPEN /
+// AFTER-HOURS / CLOSED), per the 23/5 schedule (ah.marketSession). Display
+// only: HOLD and grading still use isMarketOpen()/isMarketOpenAt().
+function isTradingDate(dateStr) {
+  const wd = new Date(dateStr + "T12:00:00Z").getUTCDay();
+  return wd !== 0 && wd !== 6 && !MARKET_HOLIDAYS.has(dateStr);
+}
+function marketSessionAt(when) {
+  const et = new Date(when.toLocaleString("en-US", { timeZone: "America/New_York" }));
+  const dateStr = etDateStr(et);
+  const next = new Date(dateStr + "T12:00:00Z"); next.setUTCDate(next.getUTCDate() + 1);
+  const nextStr = next.toISOString().slice(0, 10);
+  const closeMins = MARKET_EARLY_CLOSE_DAYS.has(dateStr) ? 780 : 960;
+  return ah.marketSession(et.getHours() * 60 + et.getMinutes(), isTradingDate(dateStr), isTradingDate(nextStr), closeMins);
+}
+
 // Today's weekday in ET (0=Sun..6=Sat) — shared by every day-of-week check
 // in this file so they can't drift from each other on the timezone
 // conversion itself, only on what they each do with the resulting number.
@@ -1790,6 +1806,10 @@ async function fetchQuote(symbol) {
     if (!data.c || data.c === 0) throw new Error("No price");
     let price  = data.c;
     let pct    = data.dp || ((data.c - data.pc) / data.pc * 100);
+    // When the shown price was set (Finnhub's t is unix seconds). Outside the
+    // regular session the app labels prices with this so a frozen print
+    // (IEX stops at 5 PM ET; overnight isn't in our feeds) never reads as live.
+    let asOf   = typeof data.t === "number" && data.t > 0 ? new Date(data.t * 1000).toISOString() : null;
     // Same pre/post-market substitution fetchTickerMetrics() already does
     // for card display -- Finnhub's free /quote.c freezes at the last
     // regular-session trade through the 4-8pm ET post-market window, so a
@@ -1805,6 +1825,7 @@ async function fetchQuote(symbol) {
       if (ext && typeof data.pc === "number" && data.pc > 0) {
         price = ext.price;
         pct   = ((ext.price - data.pc) / data.pc) * 100;
+        if (ext.timestamp) asOf = new Date(ext.timestamp).toISOString();
       }
     }
     const sign = pct >= 0 ? "+" : "";
@@ -1813,6 +1834,7 @@ async function fetchQuote(symbol) {
       change:    `${sign}${pct.toFixed(2)}%`,
       pct,
       direction: pct >= 0.5 ? "green" : pct <= -0.5 ? "red" : "flat",
+      asOf,
     };
   } catch(e) {
     console.error(`fetchQuote ${symbol}:`, e.message);
@@ -1878,6 +1900,7 @@ async function fetchTickerMetrics(symbol) {
     const q = await finnhubGet(`/quote?symbol=${symbol}`).catch(() => null);
     if (!q?.c) throw new Error("No quote");
     let price = q.c;
+    let priceAsOf = typeof q.t === "number" && q.t > 0 ? new Date(q.t * 1000).toISOString() : null;
     let pct   = q.dp ?? null; // today's %change — Gate 5 Proxy Coherence Check (Patch 4) needs this
     if (typeof q.pc === "number" && q.pc > 0) prevCloseBySymbol.set(symbol, { pc: q.pc, time: Date.now() });
 
@@ -1892,6 +1915,7 @@ async function fetchTickerMetrics(symbol) {
       if (ext && typeof q.pc === "number" && q.pc > 0) {
         price = ext.price;
         pct   = ((ext.price - q.pc) / q.pc) * 100;
+        if (ext.timestamp) priceAsOf = new Date(ext.timestamp).toISOString();
       }
     }
 
@@ -1913,7 +1937,7 @@ async function fetchTickerMetrics(symbol) {
     }
     symbolFundamentalsCache.set(symbol, fundEntry);
     return {
-      price, pct, week52hi: f.week52hi ?? null, week52lo: f.week52lo ?? null, beta: f.beta ?? null,
+      price, pct, priceAsOf, week52hi: f.week52hi ?? null, week52lo: f.week52lo ?? null, beta: f.beta ?? null,
       rangePosition,
       phaseProxy: rangePosition !== null
         ? rangePosition > 70 ? "PHASE_3"
@@ -6628,6 +6652,12 @@ app.get("/", (req, res) => res.json({
 }));
 
 // ─── MARKET + PULSE ───────────────────────────────────────────────
+// Newest SPY/QQQ price time in a /market snapshot (BTC excluded: it trades
+// 24/7, so its time would make stale stock prices look current).
+function pricesAsOfFrom(data) {
+  const ts = ["spy", "qqq"].map(k => data[k] && data[k].asOf).filter(Boolean).sort();
+  return ts.length ? ts[ts.length - 1] : null;
+}
 let marketCache = null, cacheTime = 0;
 const CACHE_MS  = 4 * 60 * 1000;
 
@@ -6668,7 +6698,8 @@ app.get("/market", async (req, res) => {
     const { pulse, pending } = await pulseForSnapshot(data);
     const result = {
       ...data, gateStatus, gateNote, btcSignal, tsmWarning,
-      marketOpen, pulse: pulse || marketCache?.pulse || null,
+      marketOpen, session: marketSessionAt(new Date()), pricesAsOf: pricesAsOfFrom(data),
+      pulse: pulse || marketCache?.pulse || null,
       timestamp: new Date().toISOString(), cached: false,
     };
     marketCache = result;
@@ -8540,7 +8571,7 @@ async function warmTrackedMarketCache() {
   const { gateStatus, gateNote, btcSignal, tsmWarning } = ah.computeGate0(data);
   const marketOpen = isMarketOpen();
   const { pulse, pending } = await pulseForSnapshot(data);
-  const result = { ...data, gateStatus, gateNote, btcSignal, tsmWarning, marketOpen, pulse: pulse || marketCache?.pulse || null, timestamp: new Date().toISOString(), cached: false };
+  const result = { ...data, gateStatus, gateNote, btcSignal, tsmWarning, marketOpen, session: marketSessionAt(new Date()), pricesAsOf: pricesAsOfFrom(data), pulse: pulse || marketCache?.pulse || null, timestamp: new Date().toISOString(), cached: false };
   marketCache = result;
   cacheTime = Date.now();
   console.log(`Market cache warmed. Gate: ${gateStatus}. Market open: ${marketOpen}`);
@@ -8926,3 +8957,46 @@ app.listen(PORT, async () => {
     console.error("Cache warm-up failed:", e.message);
   }
 });
+
+// ─── OVERNIGHT FEED PROBE (Dec 21, 2026; record only) ───────────────
+// Nasdaq/NYSE Arca trade 9 PM-4 AM ET since Dec 6, 2026, but our free
+// Alpaca plan's IEX feed has no overnight prints. Alpaca's docs disagree on
+// whether Basic can read feed=overnight / feed=boats. Once per ET night
+// (10 PM-3 AM ET, OVERNIGHT session only) ask both for SPY and log the HTTP
+// status + a truncated body: [OVERNIGHT PROBE]. Two calls a night, changes
+// nothing live. Off switch: OVERNIGHT_PROBE=off.
+let overnightProbeDate = null;
+async function maybeRunOvernightProbe() {
+  if (process.env.OVERNIGHT_PROBE === "off") return;
+  const creds = alpacaKeys();
+  if (!creds) return;
+  const now = new Date();
+  if (marketSessionAt(now) !== "OVERNIGHT") return;
+  const et = new Date(now.toLocaleString("en-US", { timeZone: "America/New_York" }));
+  const mins = et.getHours() * 60 + et.getMinutes();
+  if (!(mins >= 1320 || mins < 180)) return;
+  // One probe per night: a night belongs to the date it started on.
+  const nightOf = new Date(et.getTime() - (mins < 180 ? 86400000 : 0));
+  const key = etDateStr(nightOf);
+  if (overnightProbeDate === key) return;
+  overnightProbeDate = key;
+  const start = new Date(now.getTime() - 3 * 3600 * 1000).toISOString();
+  const end   = new Date(now.getTime() - 20 * 60 * 1000).toISOString();
+  const paths = [
+    "/v2/stocks/snapshots?symbols=SPY&feed=overnight",
+    `/v2/stocks/bars?symbols=SPY&timeframe=15Min&start=${encodeURIComponent(start)}&end=${encodeURIComponent(end)}&feed=boats`,
+  ];
+  for (const path of paths) {
+    try {
+      await alpacaThrottle();
+      const res = await fetchWithTimeout(`https://data.alpaca.markets${path}`, {
+        headers: { "APCA-API-KEY-ID": creds.key, "APCA-API-SECRET-KEY": creds.secret },
+      }, 8000);
+      const body = (await res.text()).slice(0, 400);
+      console.log(`[OVERNIGHT PROBE] ${path.split("?")[0]} ${path.includes("feed=boats") ? "boats" : "overnight"}: HTTP ${res.status} ${body}`);
+    } catch (e) {
+      console.log(`[OVERNIGHT PROBE] ${path.split("?")[0]}: error ${e.message}`);
+    }
+  }
+}
+setInterval(() => { maybeRunOvernightProbe().catch(e => console.error("[OVERNIGHT PROBE]:", e.message)); }, 5 * 60 * 1000);

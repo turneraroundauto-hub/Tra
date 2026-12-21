@@ -1087,6 +1087,29 @@ function parseBlindRead(text) {
 // in Alpaca's {t,o,h,l,c} shape. h1/h2/h3 are the close of the 4th/8th/12th
 // bar after entry, null when the session ended first. `partial` is true
 // when the last bar doesn't reach the session close (half day / gaps).
+// ─── MARKET SESSION LABEL (Dec 21, 2026) ─────────────────────────────
+// Nasdaq/NYSE Arca run 23/5 since Dec 6, 2026: Sunday 9 PM ET to Friday
+// 8 PM ET, with an 8-9 PM ET pause each weekday. This only names the
+// session for display -- HOLD and grading still key off the regular
+// 9:30-close session (isMarketOpen), unchanged. Uncertain edge, kept
+// conservative: the night session leading INTO a full holiday reads CLOSED.
+// mins = minutes after midnight ET; closeMins = 960, or 780 on early closes.
+function marketSession(mins, todayTrading, tomorrowTrading, closeMins) {
+    const close = closeMins || 960;
+    if (mins >= 1260)
+        return tomorrowTrading ? 'OVERNIGHT' : 'CLOSED';
+    if (!todayTrading)
+        return 'CLOSED';
+    if (mins < 240)
+        return 'OVERNIGHT';
+    if (mins < 570)
+        return 'PRE-MARKET';
+    if (mins < close)
+        return 'OPEN';
+    if (mins < 1200)
+        return 'AFTER-HOURS';
+    return 'CLOSED';
+}
 const TRADE_PATH_VERSION = 'P-1';
 function etHHMM(ts) {
     return new Date(ts).toLocaleTimeString('en-US', { timeZone: 'America/New_York', hour12: false, hour: '2-digit', minute: '2-digit' });
@@ -1127,6 +1150,7 @@ function tradePath(bars, entry, normalPct, closeMinET, barMin) {
     };
 }
 module.exports = {
+    marketSession: marketSession,
     TRADE_PATH_VERSION: TRADE_PATH_VERSION,
     tradePath: tradePath,
     BLIND_PROMPT_VERSION: BLIND_PROMPT_VERSION,

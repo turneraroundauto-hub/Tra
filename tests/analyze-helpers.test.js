@@ -732,3 +732,47 @@ test('blind read: facts only, no gate words or rules; reply parsing', () => {
   assert.equal(ah2.parseBlindRead('{"verdict":"SIDEWAYS"}'), null);
   assert.equal(ah2.parseBlindRead('nope'), null);
 });
+
+// ---- trade-path record (P-1, Dec 21, 2026) ----
+test.describe('tradePath', () => {
+  // 15-min bars from 10:30 ET on a December (EST, UTC-5) day.
+  const mkBars = (n, f) => Array.from({ length: n }, (_, i) => {
+    const t = new Date(Date.UTC(2026, 11, 14, 15, 30) + i * 15 * 60000).toISOString();
+    const c = f(i);
+    return { t, o: c, h: c + 1, l: c - 1, c };
+  });
+  test('raw % from entry, best/worst with ET times, checkpoints', () => {
+    const bars = mkBars(22, i => 100 + i); // 10:30 .. 15:45 ET, full session
+    const p = ah.tradePath(bars, 100, 3.1, 960);
+    assert.equal(p.v, 'P-1');
+    assert.equal(p.first_bar_at, '10:30');
+    assert.deepEqual(p.bars[0], [0, 1, -1]);
+    assert.equal(p.hi, 22); assert.equal(p.hi_at, '15:45');
+    assert.equal(p.lo, -1); assert.equal(p.lo_at, '10:30');
+    assert.deepEqual(p.at, { h1: 3, h2: 7, h3: 11, close: 21 });
+    assert.equal(p.partial, false);
+    assert.equal(p.normal_pct, 3.1);
+  });
+  test('checkpoints past the session are null, never the close', () => {
+    const bars = mkBars(5, () => 100).map((b, i) => Object.assign({}, b, { t: new Date(Date.UTC(2026, 11, 14, 19, 45) + i * 15 * 60000).toISOString() }));
+    const p = ah.tradePath(bars, 100, null, 960); // 14:45 .. 15:45 ET
+    assert.equal(p.at.h1, 0); assert.equal(p.at.h2, null); assert.equal(p.at.h3, null);
+    assert.equal(p.partial, false);
+    assert.equal(p.normal_pct, null);
+  });
+  test('early close / missing tail is partial', () => {
+    const p = ah.tradePath(mkBars(6, () => 50), 50, 2, 960); // ends 11:45 ET
+    assert.equal(p.partial, true);
+    assert.equal(ah.tradePath(mkBars(6, () => 50), 50, 2, 13 * 60).partial, true);
+  });
+  test('a DOWN call reads the record flipped', () => {
+    const p = ah.tradePath(mkBars(4, i => 100 - i), 100, 1, 960);
+    // a short's best point is the record's worst
+    assert.equal(-p.lo, 4);
+    assert.equal(-p.at.close, 3);
+  });
+  test('no bars or bad entry -> null', () => {
+    assert.equal(ah.tradePath([], 10, 1, 960), null);
+    assert.equal(ah.tradePath(mkBars(2, () => 10), 0, 1, 960), null);
+  });
+});

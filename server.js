@@ -541,10 +541,7 @@ function isMarketOpenAt(when) {
 // Named trading session for display (OVERNIGHT / PRE-MARKET / OPEN /
 // AFTER-HOURS / CLOSED), per the 23/5 schedule (ah.marketSession). Display
 // only: HOLD and grading still use isMarketOpen()/isMarketOpenAt().
-function isTradingDate(dateStr) {
-  const wd = new Date(dateStr + "T12:00:00Z").getUTCDay();
-  return wd !== 0 && wd !== 6 && !MARKET_HOLIDAYS.has(dateStr);
-}
+// isTradingDate() is defined once, near HORIZON_SESSIONS_BY_DIAL.
 function marketSessionAt(when) {
   const et = new Date(when.toLocaleString("en-US", { timeZone: "America/New_York" }));
   const dateStr = etDateStr(et);
@@ -9011,7 +9008,7 @@ setInterval(() => { maybeRunOvernightProbe().catch(e => console.error("[OVERNIGH
 // Off switch: FINNHUB_STREAM_PROBE=off.
 const FINNHUB_STREAM_PROBE_SYMBOLS = ["SPY", "QQQ", "AAPL", "NVDA", "MU", "PLTR", "HOOD", "ALAB", "IREN"];
 const finnhubStreamProbeDone = new Set();
-function etClock(ms) {
+function probeEtTime(ms) {
   return new Date(ms).toLocaleTimeString("en-US", { timeZone: "America/New_York", hour: "numeric", minute: "2-digit", second: "2-digit" });
 }
 async function maybeRunFinnhubStreamProbe() {
@@ -9069,7 +9066,7 @@ async function maybeRunFinnhubStreamProbe() {
   const parts = FINNHUB_STREAM_PROBE_SYMBOLS.map((s) => {
     const st = stats[s];
     if (!st) return `${s}: 0 trades`;
-    return `${s}: ${st.n} trades, last ${st.last} at ${etClock(st.lastT)} ET, conds [${[...st.conds].join(",")}]`;
+    return `${s}: ${st.n} trades, last ${st.last} at ${probeEtTime(st.lastT)} ET, conds [${[...st.conds].join(",")}]`;
   });
   console.log(`[FINNHUB STREAM PROBE] ${slot} ET, 120 s: ${parts.join(" | ")}${other.length ? " | other: " + other.join(" ; ") : ""}`);
 }

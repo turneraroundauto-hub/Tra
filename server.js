@@ -1623,6 +1623,43 @@ async function fetchExtendedHoursPrice(symbol) {
   }
 }
 
+// Overnight session (9 PM-4 AM ET, 23/5 trading since Dec 6, 2026): IEX has
+// no prints then, so the price comes from Alpaca's overnight feed (Blue
+// Ocean ATS; confirmed live on the free plan Dec 22, 2026, HTTP 200). A
+// print only counts if it is from the overnight session now under way
+// (within 8 h, and stamped in an OVERNIGHT session); otherwise null and the
+// caller keeps the regular-session price. Thin volume: real but jumpy.
+// Off switch: OVERNIGHT_PRICES=off.
+async function fetchOvernightPrice(symbol) {
+  if (process.env.OVERNIGHT_PRICES === "off" || !alpacaKeys()) return null;
+  try {
+    const data  = await alpacaGet(`/v2/stocks/${encodeURIComponent(symbol)}/trades/latest?feed=overnight`);
+    const trade = data.trade;
+    if (!trade || typeof trade.p !== "number" || !(trade.p > 0) || !trade.t) return null;
+    const t = new Date(trade.t);
+    if (!(Date.now() - t.getTime() < 8 * 3600 * 1000)) return null;
+    if (marketSessionAt(t) !== "OVERNIGHT") return null;
+    return { price: trade.p, timestamp: trade.t };
+  } catch (e) {
+    console.error(`fetchOvernightPrice ${symbol}:`, e.message);
+    return null;
+  }
+}
+// Outside the regular session: IEX pre/post-market print (8-9:30 AM,
+// 4-8 PM ET) or the overnight feed (OVERNIGHT session), tagged with its
+// source so the UI can say "overnight". Null = keep Finnhub's price.
+async function offHoursPrice(symbol) {
+  if (isExtendedHoursWindow()) {
+    const ext = await fetchExtendedHoursPrice(symbol);
+    return ext ? { ...ext, source: "iex" } : null;
+  }
+  if (marketSessionAt(new Date()) === "OVERNIGHT") {
+    const ovn = await fetchOvernightPrice(symbol);
+    return ovn ? { ...ovn, source: "overnight" } : null;
+  }
+  return null;
+}
+
 // ─── IMPLIED VOLATILITY (Pro + Shark, gated by tierConfig.iv) ──────
 // IV isn't a stock metric — it's derived from options prices, and
 // Finnhub's free tier (this app's main data provider) doesn't offer it at
@@ -1817,11 +1854,13 @@ async function fetchQuote(symbol) {
     // post-earnings rally was already "all over the news." Skipped for
     // crypto -- it trades 24/7 with no market-hours concept, and Alpaca
     // has no listing for the Binance-mapped symbol used above anyway.
-    if (!isCrypto && isExtendedHoursWindow()) {
-      const ext = await fetchExtendedHoursPrice(symbol);
+    let source = null;
+    if (!isCrypto) {
+      const ext = await offHoursPrice(symbol);
       if (ext && typeof data.pc === "number" && data.pc > 0) {
-        price = ext.price;
-        pct   = ((ext.price - data.pc) / data.pc) * 100;
+        price  = ext.price;
+        pct    = ((ext.price - data.pc) / data.pc) * 100;
+        source = ext.source;
         if (ext.timestamp) asOf = new Date(ext.timestamp).toISOString();
       }
     }
@@ -1832,6 +1871,7 @@ async function fetchQuote(symbol) {
       pct,
       direction: pct >= 0.5 ? "green" : pct <= -0.5 ? "red" : "flat",
       asOf,
+      source,
     };
   } catch(e) {
     console.error(`fetchQuote ${symbol}:`, e.message);
@@ -1907,13 +1947,14 @@ async function fetchTickerMetrics(symbol) {
     // %change against Finnhub's `pc` (previous close, reliable at any hour
     // since it doesn't need to track live trades). Falls back to Finnhub's
     // own (stale but non-null) values if Alpaca has nothing for this name.
-    if (isExtendedHoursWindow()) {
-      const ext = await fetchExtendedHoursPrice(symbol);
-      if (ext && typeof q.pc === "number" && q.pc > 0) {
-        price = ext.price;
-        pct   = ((ext.price - q.pc) / q.pc) * 100;
-        if (ext.timestamp) priceAsOf = new Date(ext.timestamp).toISOString();
-      }
+    // Overnight session: the overnight feed's print, same %change rule.
+    let priceSource = null;
+    const ext = await offHoursPrice(symbol);
+    if (ext && typeof q.pc === "number" && q.pc > 0) {
+      price = ext.price;
+      pct   = ((ext.price - q.pc) / q.pc) * 100;
+      priceSource = ext.source;
+      if (ext.timestamp) priceAsOf = new Date(ext.timestamp).toISOString();
     }
 
     let fundEntry = symbolFundamentalsCache.get(symbol);
@@ -1934,7 +1975,7 @@ async function fetchTickerMetrics(symbol) {
     }
     symbolFundamentalsCache.set(symbol, fundEntry);
     return {
-      price, pct, priceAsOf, week52hi: f.week52hi ?? null, week52lo: f.week52lo ?? null, beta: f.beta ?? null,
+      price, pct, priceAsOf, priceSource, week52hi: f.week52hi ?? null, week52lo: f.week52lo ?? null, beta: f.beta ?? null,
       rangePosition,
       phaseProxy: rangePosition !== null
         ? rangePosition > 70 ? "PHASE_3"
@@ -6655,6 +6696,10 @@ function pricesAsOfFrom(data) {
   const ts = ["spy", "qqq"].map(k => data[k] && data[k].asOf).filter(Boolean).sort();
   return ts.length ? ts[ts.length - 1] : null;
 }
+// "overnight" when SPY or QQQ is priced from the overnight feed, else null.
+function pricesSourceFrom(data) {
+  return ["spy", "qqq"].some(k => data[k] && data[k].source === "overnight") ? "overnight" : null;
+}
 let marketCache = null, cacheTime = 0;
 const CACHE_MS  = 4 * 60 * 1000;
 
@@ -6695,7 +6740,7 @@ app.get("/market", async (req, res) => {
     const { pulse, pending } = await pulseForSnapshot(data);
     const result = {
       ...data, gateStatus, gateNote, btcSignal, tsmWarning,
-      marketOpen, session: marketSessionAt(new Date()), pricesAsOf: pricesAsOfFrom(data),
+      marketOpen, session: marketSessionAt(new Date()), pricesAsOf: pricesAsOfFrom(data), pricesSource: pricesSourceFrom(data),
       pulse: pulse || marketCache?.pulse || null,
       timestamp: new Date().toISOString(), cached: false,
     };
@@ -8568,7 +8613,7 @@ async function warmTrackedMarketCache() {
   const { gateStatus, gateNote, btcSignal, tsmWarning } = ah.computeGate0(data);
   const marketOpen = isMarketOpen();
   const { pulse, pending } = await pulseForSnapshot(data);
-  const result = { ...data, gateStatus, gateNote, btcSignal, tsmWarning, marketOpen, session: marketSessionAt(new Date()), pricesAsOf: pricesAsOfFrom(data), pulse: pulse || marketCache?.pulse || null, timestamp: new Date().toISOString(), cached: false };
+  const result = { ...data, gateStatus, gateNote, btcSignal, tsmWarning, marketOpen, session: marketSessionAt(new Date()), pricesAsOf: pricesAsOfFrom(data), pricesSource: pricesSourceFrom(data), pulse: pulse || marketCache?.pulse || null, timestamp: new Date().toISOString(), cached: false };
   marketCache = result;
   cacheTime = Date.now();
   console.log(`Market cache warmed. Gate: ${gateStatus}. Market open: ${marketOpen}`);

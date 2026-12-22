@@ -9000,3 +9000,77 @@ async function maybeRunOvernightProbe() {
   }
 }
 setInterval(() => { maybeRunOvernightProbe().catch(e => console.error("[OVERNIGHT PROBE]:", e.message)); }, 5 * 60 * 1000);
+
+// ─── FINNHUB STREAM PROBE (Dec 22, 2026; record only) ───────────────
+// Question: does Finnhub's free WebSocket trade stream carry after-hours
+// prints past 5 PM ET (when IEX, and so our free Alpaca feed, stops)?
+// Twice per trading day (first tick after 6:00 PM ET and after 7:30 PM ET,
+// AFTER-HOURS session only) open one stream for a few symbols, listen 120 s,
+// then log per symbol: trade count, last price, last trade time (ET) and
+// the condition codes seen: [FINNHUB STREAM PROBE]. Changes nothing live.
+// Off switch: FINNHUB_STREAM_PROBE=off.
+const FINNHUB_STREAM_PROBE_SYMBOLS = ["SPY", "QQQ", "AAPL", "NVDA", "MU", "PLTR", "HOOD", "ALAB", "IREN"];
+const finnhubStreamProbeDone = new Set();
+function etClock(ms) {
+  return new Date(ms).toLocaleTimeString("en-US", { timeZone: "America/New_York", hour: "numeric", minute: "2-digit", second: "2-digit" });
+}
+async function maybeRunFinnhubStreamProbe() {
+  if (process.env.FINNHUB_STREAM_PROBE === "off") return;
+  const key = FH_KEY();
+  if (!key) return;
+  if (typeof WebSocket === "undefined") {
+    console.log("[FINNHUB STREAM PROBE] skipped: no global WebSocket in this Node version");
+    return;
+  }
+  const now = new Date();
+  if (marketSessionAt(now) !== "AFTER-HOURS") return;
+  const et = new Date(now.toLocaleString("en-US", { timeZone: "America/New_York" }));
+  const mins = et.getHours() * 60 + et.getMinutes();
+  const slot = mins >= 1170 ? "7:30pm" : mins >= 1080 ? "6:00pm" : null;
+  if (!slot) return;
+  const runKey = `${etDateStr(now)} ${slot}`;
+  if (finnhubStreamProbeDone.has(runKey)) return;
+  finnhubStreamProbeDone.add(runKey);
+
+  const stats = {};
+  const other = [];
+  await new Promise((resolve) => {
+    let ws;
+    const finish = () => { try { ws && ws.close(); } catch (_) {} resolve(); };
+    const timer = setTimeout(finish, 120000);
+    try {
+      ws = new WebSocket(`wss://ws.finnhub.io?token=${encodeURIComponent(key)}`);
+    } catch (e) {
+      other.push(`connect error ${e.message}`);
+      clearTimeout(timer);
+      return resolve();
+    }
+    ws.addEventListener("open", () => {
+      for (const s of FINNHUB_STREAM_PROBE_SYMBOLS) ws.send(JSON.stringify({ type: "subscribe", symbol: s }));
+    });
+    ws.addEventListener("message", (ev) => {
+      let msg;
+      try { msg = JSON.parse(typeof ev.data === "string" ? ev.data : String(ev.data)); } catch (_) { return; }
+      if (msg.type === "trade" && Array.isArray(msg.data)) {
+        for (const t of msg.data) {
+          const st = stats[t.s] || (stats[t.s] = { n: 0, last: null, lastT: 0, conds: new Set() });
+          st.n += 1;
+          if (t.t >= st.lastT) { st.lastT = t.t; st.last = t.p; }
+          for (const c of (t.c || [])) st.conds.add(String(c));
+        }
+      } else if (msg.type !== "ping" && other.length < 5) {
+        other.push(JSON.stringify(msg).slice(0, 200));
+      }
+    });
+    ws.addEventListener("error", (e) => { if (other.length < 5) other.push(`socket error ${e.message || "unknown"}`); });
+    ws.addEventListener("close", (e) => { clearTimeout(timer); if (e.code !== 1000 && e.code !== 1005 && other.length < 5) other.push(`closed ${e.code} ${e.reason || ""}`.trim()); resolve(); });
+  });
+
+  const parts = FINNHUB_STREAM_PROBE_SYMBOLS.map((s) => {
+    const st = stats[s];
+    if (!st) return `${s}: 0 trades`;
+    return `${s}: ${st.n} trades, last ${st.last} at ${etClock(st.lastT)} ET, conds [${[...st.conds].join(",")}]`;
+  });
+  console.log(`[FINNHUB STREAM PROBE] ${slot} ET, 120 s: ${parts.join(" | ")}${other.length ? " | other: " + other.join(" ; ") : ""}`);
+}
+setInterval(() => { maybeRunFinnhubStreamProbe().catch(e => console.error("[FINNHUB STREAM PROBE]:", e.message)); }, 60 * 1000);

@@ -826,3 +826,24 @@ test("suggestedNameMatches: right name on the wrong ticker is rejected", () => {
   assert.equal(ah.suggestedNameMatches("GE Vernova", "General Electric Co"), false);
   assert.equal(ah.suggestedNameMatches("Nike", null), false);
 });
+
+test("broaderTopicQueries: names lead, then fewer words", () => {
+  assert.deepEqual(ah.broaderTopicQueries("Shein tariffs on fast fashion imports"), ["Shein tariffs", "Shein"]);
+  assert.deepEqual(ah.broaderTopicQueries("new tariffs on Shein"), ["Shein tariffs", "Shein"]);
+  assert.deepEqual(ah.broaderTopicQueries("data center power demand"), ["data center", "data"]);
+  assert.deepEqual(ah.broaderTopicQueries("Shein tariffs"), ["Shein"]);
+  assert.deepEqual(ah.broaderTopicQueries("Gold"), []);
+  assert.deepEqual(ah.broaderTopicQueries(""), []);
+});
+
+test("isOffTopic: the Amazon story cited for Shein is off topic whatever the model says", () => {
+  const q = "Shein tariffs on fast fashion imports";
+  const amazon = { headline: "Amazon shares are doing something unusual", summary: "Options pricing suggests uncertainty." };
+  assert.equal(ah.isOffTopic(q, amazon, true), true);
+  assert.equal(ah.isOffTopic(q, amazon, undefined), true);
+  const shein = { headline: "Shein faces a new tariff in Europe", summary: "" };
+  assert.equal(ah.topicWordHits(q, shein), 2);
+  assert.equal(ah.isOffTopic(q, shein, true), false);
+  assert.equal(ah.isOffTopic(q, shein, undefined), false);
+  assert.equal(ah.isOffTopic(q, { headline: "Fast food sales climb" }, false), true);
+});

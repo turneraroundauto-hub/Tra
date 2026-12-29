@@ -837,6 +837,19 @@ function etOffsetIso(dateStr: string): string {
   const h = 12 - etNoon.getHours();
   return '-' + String(h).padStart(2, '0') + ':00';
 }
+// Is Finnhub's quote stale (Dec 29, 2026)? Finnhub's free /quote can stop
+// updating for a name mid-session (MU/ALAB/IREN on Dec 22 held a 2:41 PM ET
+// price past the close). quoteMs = the quote's own time (Finnhub t); during
+// the regular session it is stale when more than 15 min old; outside it, when
+// it predates the last regular-session close by more than 5 min. Unknown time
+// = not stale (nothing to compare).
+function quoteIsStale(quoteMs: number | null, nowMs: number, sessionOpen: boolean, lastCloseMs: number | null): boolean {
+  if (typeof quoteMs !== 'number' || !(quoteMs > 0)) return false;
+  if (sessionOpen) return nowMs - quoteMs > 15 * 60 * 1000;
+  if (typeof lastCloseMs !== 'number') return false;
+  return quoteMs < lastCloseMs - 5 * 60 * 1000;
+}
+
 // The regular-session open (9:30 ET) for an ET date, as an ISO timestamp.
 function sessionOpenIso(dateStr: string): string {
   return dateStr + 'T09:30:00' + etOffsetIso(dateStr);
@@ -1159,6 +1172,7 @@ module.exports = {
   extractFirstJsonObject: extractFirstJsonObject,
   etOffsetIso: etOffsetIso,
   sessionOpenIso: sessionOpenIso,
+  quoteIsStale: quoteIsStale,
   BRACKET_VERSION: BRACKET_VERSION,
   longBracket: longBracket,
   BRACKET_VETO_VERSION: BRACKET_VETO_VERSION,

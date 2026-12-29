@@ -1660,6 +1660,66 @@ async function offHoursPrice(symbol) {
   return null;
 }
 
+// ─── STALE FINNHUB QUOTES (Dec 29, 2026) ────────────────────────────
+// Finnhub's free /quote sometimes stops updating a name mid-session: on
+// Dec 22 MU/ALAB/IREN held a 2:41 PM ET price (MU $772.31) past the close
+// (official close $773.92), so cards and %change were wrong all evening.
+// When the quote is stale (ah.quoteIsStale), use the last IEX trade at or
+// before the last regular-session close (outside the session) or now (in
+// session), if it is newer than Finnhub's. Null = keep Finnhub's price.
+// Off switch: STALE_QUOTE_FIX=off.
+
+// The last regular-session close (4 PM ET, 1 PM on early-close days) that
+// has already happened, as { ms, date }.
+function lastSessionClose(now = new Date()) {
+  const et = new Date(now.toLocaleString("en-US", { timeZone: "America/New_York" }));
+  let dateStr = etDateStr(et);
+  const mins = et.getHours() * 60 + et.getMinutes();
+  if (!(isTradingDate(dateStr) && mins >= sessionCloseMinFor(dateStr))) {
+    const d = new Date(`${dateStr}T12:00:00Z`);
+    do { d.setUTCDate(d.getUTCDate() - 1); } while (!isTradingDate(d.toISOString().slice(0, 10)));
+    dateStr = d.toISOString().slice(0, 10);
+  }
+  const cm = sessionCloseMinFor(dateStr);
+  const hhmm = `${String(Math.floor(cm / 60)).padStart(2, "0")}:${String(cm % 60).padStart(2, "0")}`;
+  return { ms: new Date(`${dateStr}T${hhmm}:00${ah.etOffsetIso(dateStr)}`).getTime(), date: dateStr };
+}
+
+const staleQuoteFixCache = new Map();   // per symbol per close (or per minute in session) -> fix or null
+const staleQuoteLogged   = new Set();   // `${symbol}|${ET date}` -> logged once
+async function freshenStaleQuote(symbol, quoteMs) {
+  if (process.env.STALE_QUOTE_FIX === "off" || !alpacaKeys()) return null;
+  const now = new Date();
+  const open = isMarketOpenAt(now);
+  const close = lastSessionClose(now);
+  if (!ah.quoteIsStale(quoteMs, now.getTime(), open, close.ms)) return null;
+  // Closed session: one lookup per close. In session: at most one a minute.
+  const key = open ? `${symbol}|m${Math.floor(now.getTime() / 60000)}` : `${symbol}|${close.ms}`;
+  if (staleQuoteFixCache.has(key)) return staleQuoteFixCache.get(key);
+  if (staleQuoteFixCache.size > 2000) staleQuoteFixCache.clear();
+  try {
+    const day   = open ? etDateStr(new Date(now.toLocaleString("en-US", { timeZone: "America/New_York" }))) : close.date;
+    const start = ah.sessionOpenIso(day);
+    const end   = open ? now.toISOString() : new Date(close.ms).toISOString();
+    const data  = await alpacaGet(`/v2/stocks/${encodeURIComponent(symbol)}/trades?feed=iex&start=${encodeURIComponent(start)}&end=${encodeURIComponent(end)}&limit=1&sort=desc`);
+    const tr    = Array.isArray(data.trades) ? data.trades[0] : null;
+    let fix = null;
+    if (tr && typeof tr.p === "number" && tr.p > 0 && tr.t && new Date(tr.t).getTime() > quoteMs) {
+      fix = { price: tr.p, timestamp: tr.t };
+      const logKey = `${symbol}|${day}`;
+      if (!staleQuoteLogged.has(logKey)) {
+        staleQuoteLogged.add(logKey);
+        console.log(`[QUOTE] ${symbol}: Finnhub price stale (as of ${new Date(quoteMs).toISOString()}), using IEX ${open ? "latest" : "close"} $${tr.p} at ${tr.t}`);
+      }
+    }
+    staleQuoteFixCache.set(key, fix);
+    return fix;
+  } catch (e) {
+    console.error(`freshenStaleQuote ${symbol}:`, e.message);
+    return null;
+  }
+}
+
 // ─── IMPLIED VOLATILITY (Pro + Shark, gated by tierConfig.iv) ──────
 // IV isn't a stock metric — it's derived from options prices, and
 // Finnhub's free tier (this app's main data provider) doesn't offer it at
@@ -1862,6 +1922,13 @@ async function fetchQuote(symbol) {
         pct    = ((ext.price - data.pc) / data.pc) * 100;
         source = ext.source;
         if (ext.timestamp) asOf = new Date(ext.timestamp).toISOString();
+      } else if (!ext && typeof data.pc === "number" && data.pc > 0) {
+        const fix = await freshenStaleQuote(symbol, asOf ? new Date(asOf).getTime() : null);
+        if (fix) {
+          price = fix.price;
+          pct   = ((fix.price - data.pc) / data.pc) * 100;
+          asOf  = new Date(fix.timestamp).toISOString();
+        }
       }
     }
     const sign = pct >= 0 ? "+" : "";
@@ -1955,6 +2022,13 @@ async function fetchTickerMetrics(symbol) {
       pct   = ((ext.price - q.pc) / q.pc) * 100;
       priceSource = ext.source;
       if (ext.timestamp) priceAsOf = new Date(ext.timestamp).toISOString();
+    } else if (!ext && typeof q.pc === "number" && q.pc > 0) {
+      const fix = await freshenStaleQuote(symbol, priceAsOf ? new Date(priceAsOf).getTime() : null);
+      if (fix) {
+        price     = fix.price;
+        pct       = ((fix.price - q.pc) / q.pc) * 100;
+        priceAsOf = new Date(fix.timestamp).toISOString();
+      }
     }
 
     let fundEntry = symbolFundamentalsCache.get(symbol);

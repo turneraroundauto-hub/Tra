@@ -799,3 +799,30 @@ test.describe('marketSession', () => {
     assert.equal(S(120, false, true), 'CLOSED');   // early hours of a holiday
   });
 });
+
+test("freshnessFromAge: measured from the publish time", () => {
+  const now = Date.UTC(2026, 11, 29), h = 3600000;
+  assert.equal(ah.freshnessFromAge(now, now), 100);
+  assert.equal(ah.freshnessFromAge(now + h, now), 100);
+  assert.equal(ah.freshnessFromAge(now - 48 * h, now), 50);
+  assert.equal(ah.freshnessFromAge(now - 14 * 24 * h, now), 1);
+  assert.equal(ah.freshnessFromAge(Date.UTC(2025, 3, 17), now), 0);
+  for (const bad of [null, undefined, NaN, "x"]) assert.equal(ah.freshnessFromAge(bad, now), null);
+});
+
+test("parseSuggestedCompanies: keeps clean, new tickers only", () => {
+  assert.deepEqual(ah.parseSuggestedCompanies([
+    { name: "Amazon", ticker: "amzn" }, { name: "Amazon", ticker: "AMZN" }, { name: "", ticker: "GPS" },
+    { name: "Shein", ticker: "N/A" }, { name: "Nike", ticker: "NKE" }, null,
+  ], ["NKE"]), [{ symbol: "AMZN", name: "Amazon" }]);
+  assert.deepEqual(ah.parseSuggestedCompanies(undefined, []), []);
+});
+
+test("suggestedNameMatches: right name on the wrong ticker is rejected", () => {
+  assert.equal(ah.suggestedNameMatches("Amazon", "Amazon.com Inc"), true);
+  assert.equal(ah.suggestedNameMatches("The Gap", "Gap Inc"), true);
+  assert.equal(ah.suggestedNameMatches("PDD Holdings", "PDD Holdings Inc"), true);
+  assert.equal(ah.suggestedNameMatches("Vertiv", "Verisign Inc"), false);
+  assert.equal(ah.suggestedNameMatches("GE Vernova", "General Electric Co"), false);
+  assert.equal(ah.suggestedNameMatches("Nike", null), false);
+});

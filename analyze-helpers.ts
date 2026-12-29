@@ -344,6 +344,45 @@ function rankTopicalArticles(query: string, articles: any[]): { articles: any[];
   const hits = list.filter(a => { const t = `${a && a.headline || ""} ${a && a.summary || ""}`; return res.some(r => r.test(t)); });
   return hits.length ? { articles: hits, matched: hits.length } : { articles: list, matched: 0 };
 }
+// Agitator topical retry + honesty check (Dec 29, 2026). "Shein tariffs on
+// fast fashion imports" found nothing as a full phrase, so the app cited an
+// unrelated general story as if it were on topic.
+function topicWords(query: string): string[] {
+  const seen = new Set<string>();
+  return String(query || "").split(/[^A-Za-z0-9]+/).filter(w => {
+    const k = w.toLowerCase();
+    if (k.length < 3 || TOPIC_STOPWORDS.has(k) || seen.has(k)) return false;
+    seen.add(k);
+    return true;
+  });
+}
+// Shorter searches to try when the full phrase finds nothing: the two key
+// words, then the first one. Capitalized words (names) lead; otherwise the
+// typed order stands.
+function broaderTopicQueries(query: string): string[] {
+  const words = topicWords(query);
+  const caps = words.filter(w => /^[A-Z]/.test(w));
+  const ordered = [...caps, ...words.filter(w => !caps.includes(w))];
+  const full = String(query || "").trim().toLowerCase();
+  const out: string[] = [];
+  for (const n of [2, 1]) {
+    if (ordered.length < n) continue;
+    const q = ordered.slice(0, n).join(" ");
+    if (q.toLowerCase() !== full && !out.includes(q)) out.push(q);
+  }
+  return out;
+}
+// How many of the topic's words an article uses (singular/plural alike).
+function topicWordHits(query: string, article: any): number {
+  const text = `${article && article.headline || ""} ${article && article.summary || ""}`;
+  return topicWords(query).filter(w => new RegExp("\\b" + w.replace(/s$/i, "") + "(s|es)?\\b", "i").test(text)).length;
+}
+// True when the cited story isn't about the topic: the model said so, or the
+// story uses none of the topic's words (whatever the model said).
+function isOffTopic(query: string, article: any, modelOnTopic: any): boolean {
+  if (modelOnTopic === false) return true;
+  return topicWords(query).length > 0 && topicWordHits(query, article) === 0;
+}
 // Agitator topical path (Dec 29, 2026). Freshness is measured from the cited
 // article's real publish time, never guessed by the model (a 20-month-old
 // story once scored 78). Halves every 48 h: new 100, 1 day 71, 2 days 50,
@@ -1192,6 +1231,9 @@ module.exports = {
   pctAboveSma: pctAboveSma,
   pickBestRegime: pickBestRegime,
   rankTopicalArticles: rankTopicalArticles,
+  broaderTopicQueries: broaderTopicQueries,
+  topicWordHits: topicWordHits,
+  isOffTopic: isOffTopic,
   freshnessFromAge: freshnessFromAge,
   parseSuggestedCompanies: parseSuggestedCompanies,
   suggestedNameMatches: suggestedNameMatches,

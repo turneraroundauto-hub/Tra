@@ -3072,7 +3072,7 @@ function marketauxBudgetOk() {
 // last 14 days, then 30 when that finds nothing (each request counts against
 // the daily budget). Undated or older articles are dropped here too.
 const MARKETAUX_WINDOWS_DAYS = [14, 30];
-async function fetchMarketauxNews(query) {
+async function fetchMarketauxNews(query, windowsDays = MARKETAUX_WINDOWS_DAYS) {
   const key = String(query).trim().toLowerCase();
   if (!key) return [];
   const cached = marketauxSearchCache.get(key);
@@ -3081,7 +3081,7 @@ async function fetchMarketauxNews(query) {
   if (!apiKey) return [];
   try {
     let mapped = [];
-    for (const days of MARKETAUX_WINDOWS_DAYS) {
+    for (const days of windowsDays) {
       if (!marketauxBudgetOk()) {
         console.error(`fetchMarketauxNews "${query}": daily budget (${MARKETAUX_DAILY_LIMIT}) exhausted, skipping`);
         return [];
@@ -3195,9 +3195,11 @@ decline to pick one; always choose the closest available match, even if
 the connection is broad rather than exact -- picking the best available
 option is always more useful than refusing. Return ONLY this exact JSON
 shape, no other text, no markdown fences:
-{"index":N,"sentiment":"BULLISH"|"BEARISH"|"NEUTRAL","summary":"...","companies":["Name1","Name2"],"surprise":N,"uncertainty":N,"related":[{"name":"...","ticker":"..."}]}
+{"index":N,"onTopic":true|false,"sentiment":"BULLISH"|"BEARISH"|"NEUTRAL","summary":"...","companies":["Name1","Name2"],"surprise":N,"uncertainty":N,"related":[{"name":"...","ticker":"..."}]}
 - index: the number of the closest article -- always a real number from
   the list, never omitted
+- onTopic: true only if that article is really about the user's topic; false
+  if it is just the closest one available
 - sentiment: the likely overall market read implied by that one article
 - summary: one plain sentence distilling what that article means for
   markets -- about the article you picked, not the user's original text
@@ -3342,11 +3344,21 @@ async function computeTopicalFallback(query, knownSymbols, opts = {}) {
     // they're listed first, but the generic pool stays as a real fallback
     // if Marketaux has no key set / is out of quota / returns nothing.
     const newsSymbols = Array.isArray(opts.newsSymbols) ? opts.newsSymbols : [];
-    const [marketauxArticles, generalArticles, ...symbolLists] = await Promise.all([
+    let [marketauxArticles, generalArticles, ...symbolLists] = await Promise.all([
       fetchMarketauxNews(query),
       fetchGeneralNews(),
       ...newsSymbols.map(sym => fetchSymbolNewsList(sym, 4)),
     ]);
+    // Full phrase found nothing: search again with fewer words. Skipped when
+    // the other feeds already carry a story on the topic. One 30-day call
+    // each, so a miss costs at most 2 more of the daily budget.
+    let searchedAs = query;
+    if (!marketauxArticles.length && ![].concat(...symbolLists, generalArticles).some(a => ah.topicWordHits(query, a) >= 2)) {
+      for (const shorter of ah.broaderTopicQueries(query)) {
+        marketauxArticles = await fetchMarketauxNews(shorter, MARKETAUX_WINDOWS_DAYS.slice(-1));
+        if (marketauxArticles.length) { searchedAs = shorter; break; }
+      }
+    }
     const seenUrls = new Set();
     const pool = [...marketauxArticles, ...[].concat(...symbolLists), ...generalArticles].filter(a => {
       if (!a.url || seenUrls.has(a.url)) return false;
@@ -3357,7 +3369,7 @@ async function computeTopicalFallback(query, knownSymbols, opts = {}) {
     // their own; the whole pool only when none do (ah.rankTopicalArticles).
     const ranked = ah.rankTopicalArticles(query, pool);
     const articles = ranked.articles.slice(0, 20);
-    console.log(`computeTopicalFallback "${query}": pool ${pool.length} (marketaux ${marketauxArticles.length}, symbol ${[].concat(...symbolLists).length}), ${ranked.matched} mention the topic`);
+    console.log(`computeTopicalFallback "${query}": pool ${pool.length} (marketaux ${marketauxArticles.length}, symbol ${[].concat(...symbolLists).length}), ${ranked.matched} mention the topic${searchedAs !== query ? `, searched as "${searchedAs}"` : ""}`);
     if (!apiKey) {
       console.error(`computeTopicalFallback "${query}": ANTHROPIC_API_KEY not set`);
     } else if (!articles.length) {
@@ -3464,6 +3476,7 @@ async function computeTopicalFallback(query, knownSymbols, opts = {}) {
             const factors = computeTopicalFactors(aiFactors, companies.filter(c => !c.suggested));
             result = {
               headline: article.headline, url: article.url, source: article.source,
+              offTopic: ah.isOffTopic(query, article, parsed.onTopic),
               sentiment, summary: parsed.summary.trim(),
               companies, factors,
               composite: computeAgitatorComposite(factors),
@@ -5835,7 +5848,7 @@ app.get("/agitator", async (req, res) => {
         proxyTicker: commodityEntry.proxyTicker,
         proxyPrice: proxyQuote ? proxyQuote.price : null,
         proxyChange: proxyQuote ? proxyQuote.change : null,
-        news: topical ? { headline: topical.headline, url: topical.url, source: topical.source, sentiment: topical.sentiment, summary: topical.summary } : null,
+        news: topical ? { headline: topical.headline, url: topical.url, source: topical.source, sentiment: topical.sentiment, summary: topical.summary, offTopic: topical.offTopic } : null,
         related,
         // Signal breakdown -- computeTopicalFallback() already computes
         // this (it's the same function Path B uses), previously discarded
@@ -5938,7 +5951,7 @@ app.get("/agitator", async (req, res) => {
         resolved: false, query: raw, suggestion,
         topical: topical ? {
           headline: topical.headline, url: topical.url, source: topical.source,
-          sentiment: topical.sentiment, summary: topical.summary,
+          sentiment: topical.sentiment, summary: topical.summary, offTopic: topical.offTopic,
           companies: topical.companies,
           composite: topical.composite,
           factors: isFullPathB ? topical.factors : undefined,

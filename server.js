@@ -305,7 +305,7 @@ async function resolveAuth(token) {
 
       const sub = await getSubscriber(user.email);
       const subStatus = sub ? (sub.status || "").trim().toLowerCase() : "none";
-      const tier = (sub && subStatus === "active") ? sub.tier : "free";
+      const tier = credits.withOwnerFloor(user.email, (sub && subStatus === "active") ? sub.tier : "free");
       console.log(`Auth: ${user.email} → subscriber ${sub ? "found" : "MISSING"} (status: ${subStatus}) → tier: ${tier}`);
 
       const data = { user, tier };
@@ -8263,7 +8263,7 @@ app.post("/auth/login", async (req, res) => {
     if (error) return res.status(401).json({ error: error.message });
     const sub = await getSubscriber(data.user.email);
     const subStatus = sub ? (sub.status || "").trim().toLowerCase() : "none";
-    const tier = (sub && subStatus === "active") ? sub.tier : "free";
+    const tier = credits.withOwnerFloor(data.user.email, (sub && subStatus === "active") ? sub.tier : "free");
 
     // Determine correct app URL for this tier
     const TIER_URLS = {
@@ -8486,6 +8486,9 @@ app.post("/stripe/webhook", async (req, res) => {
                || null;
 
   const tierInfo = PRICE_TO_TIER[priceId];
+  // Tier to store for this account: the billed one, or Pro for an owner
+  // account (OWNER_PRO_EMAILS), so a renewal can't knock it back down.
+  const grantTier = (billed) => credits.withOwnerFloor(email, billed);
 
   console.log(`[STRIPE WEBHOOK] Email: ${email || "NOT FOUND"}, Price: ${priceId || "NOT FOUND"}, Tier: ${tierInfo?.tier || "NOT MATCHED"}`);
 
@@ -8500,9 +8503,9 @@ app.post("/stripe/webhook", async (req, res) => {
           const subPriceId = sub.items.data[0].price.id;
           const subTierInfo = PRICE_TO_TIER[subPriceId];
           if (subTierInfo) {
-            await credits.upgradeTier(`sub:${email}`, subTierInfo.tier);
-            await upsertSubscriber(email, subTierInfo.tier, data.customer, data.subscription);
-            console.log(`[STRIPE WEBHOOK] Checkout: ${email} upgraded to ${subTierInfo.tier}`);
+            await credits.upgradeTier(`sub:${email}`, grantTier(subTierInfo.tier));
+            await upsertSubscriber(email, grantTier(subTierInfo.tier), data.customer, data.subscription);
+            console.log(`[STRIPE WEBHOOK] Checkout: ${email} upgraded to ${grantTier(subTierInfo.tier)}`);
           } else {
             console.log(`[STRIPE WEBHOOK] Checkout: no tier match for price ${subPriceId}`);
           }
@@ -8515,9 +8518,9 @@ app.post("/stripe/webhook", async (req, res) => {
     case "customer.subscription.updated":
       if (tierInfo && email) {
         // Use email-based key so credits align with Supabase auth
-        await credits.upgradeTier(`sub:${email}`, tierInfo.tier);
-        await upsertSubscriber(email, tierInfo.tier, data.customer, data.id);
-        console.log(`[STRIPE WEBHOOK] Subscription: ${email} upgraded to ${tierInfo.tier}`);
+        await credits.upgradeTier(`sub:${email}`, grantTier(tierInfo.tier));
+        await upsertSubscriber(email, grantTier(tierInfo.tier), data.customer, data.id);
+        console.log(`[STRIPE WEBHOOK] Subscription: ${email} upgraded to ${grantTier(tierInfo.tier)}`);
       } else {
         console.log(`[STRIPE WEBHOOK] Subscription: missing email or tier match — email=${email}, tier=${tierInfo?.tier}`);
       }
@@ -8530,18 +8533,18 @@ app.post("/stripe/webhook", async (req, res) => {
       // different, never-read key here, so the cancellation never
       // actually reached the record real requests use.
       if (email && tierInfo) {
-        await credits.setTier(`sub:${email}`, "free");
-        await upsertSubscriber(email, "free", null, null);
-        console.log(`Stripe: ${email} cancelled — downgraded to free, credits preserved`);
+        await credits.setTier(`sub:${email}`, grantTier("free"));
+        await upsertSubscriber(email, grantTier("free"), null, null);
+        console.log(`Stripe: ${email} cancelled — now ${grantTier("free")}, credits preserved`);
       }
       break;
 
     case "invoice.payment_succeeded":
       // Initial payment or monthly renewal — ensure subscriber row is correct
       if (email && tierInfo) {
-        await credits.upgradeTier(`sub:${email}`, tierInfo.tier);
-        await upsertSubscriber(email, tierInfo.tier, data.customer, data.subscription);
-        console.log(`[STRIPE WEBHOOK] Payment: ${email} confirmed on ${tierInfo.tier}`);
+        await credits.upgradeTier(`sub:${email}`, grantTier(tierInfo.tier));
+        await upsertSubscriber(email, grantTier(tierInfo.tier), data.customer, data.subscription);
+        console.log(`[STRIPE WEBHOOK] Payment: ${email} confirmed on ${grantTier(tierInfo.tier)}`);
       } else {
         console.log(`[STRIPE WEBHOOK] Payment: email=${email}, tier=${tierInfo?.tier} — skipped`);
       }

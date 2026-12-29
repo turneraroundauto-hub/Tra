@@ -420,8 +420,20 @@ async function setTier(apiKey, tier) {
   return supabaseClient ? setTierSupabase(apiKey, tier) : setTierLocal(apiKey, tier);
 }
 
+// Owner override (Dec 29, 2026): accounts in the OWNER_PRO_EMAILS env var
+// (comma list) are never below Pro, whatever plan Stripe bills. It is a
+// floor: Shark stays Shark. Emails stay in Render, never in this public
+// repo. Unset = no effect on anyone.
+const TIER_RANK = { free: 1, starter: 2, pro: 3, shark: 4 };
+function withOwnerFloor(email, tier) {
+  const owners = (process.env.OWNER_PRO_EMAILS || "").split(",").map(s => s.trim().toLowerCase()).filter(Boolean);
+  if (!email || !owners.includes(String(email).trim().toLowerCase())) return tier;
+  return (TIER_RANK[tier] || 0) < TIER_RANK.pro ? "pro" : tier;
+}
+
 module.exports = {
   TIERS,
+  withOwnerFloor,
   setSupabase,
   loadCredits,
   getUser,

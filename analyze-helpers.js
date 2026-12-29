@@ -307,6 +307,47 @@ function rankTopicalArticles(query, articles) {
     const hits = list.filter(a => { const t = `${a && a.headline || ""} ${a && a.summary || ""}`; return res.some(r => r.test(t)); });
     return hits.length ? { articles: hits, matched: hits.length } : { articles: list, matched: 0 };
 }
+// Agitator topical path (Dec 29, 2026). Freshness is measured from the cited
+// article's real publish time, never guessed by the model (a 20-month-old
+// story once scored 78). Halves every 48 h: new 100, 1 day 71, 2 days 50,
+// 1 week 9, 2 weeks 1. The half-life is a starting guess.
+const FRESHNESS_HALF_LIFE_HOURS = 48;
+function freshnessFromAge(publishedAtMs, nowMs) {
+    if (typeof publishedAtMs !== "number" || !Number.isFinite(publishedAtMs))
+        return null;
+    const hours = Math.max(0, (nowMs - publishedAtMs) / 3600000);
+    return Math.round(100 * Math.pow(0.5, hours / FRESHNESS_HALF_LIFE_HOURS));
+}
+// Model-suggested related companies: shape check only. The server still has to
+// confirm each ticker's real company name and live price.
+function parseSuggestedCompanies(raw, exclude) {
+    const seen = new Set((exclude || []).map(s => String(s).toUpperCase()));
+    const out = [];
+    for (const r of (Array.isArray(raw) ? raw : [])) {
+        const symbol = String((r && r.ticker) || "").trim().toUpperCase();
+        const name = String((r && r.name) || "").trim();
+        if (!/^[A-Z]{1,5}$/.test(symbol) || !name || seen.has(symbol))
+            continue;
+        seen.add(symbol);
+        out.push({ symbol, name });
+        if (out.length >= 5)
+            break;
+    }
+    return out;
+}
+// Does the suggested name belong to the ticker's real company? Compares the
+// first word ("Amazon" vs "Amazon.com Inc"), so a right name on a wrong ticker
+// is rejected.
+function suggestedNameMatches(suggested, realName) {
+    const first = (t) => (String(t || "").toLowerCase().replace(/^the\s+/, "").split(/\s+/)[0] || "").replace(/[^a-z0-9]/g, "");
+    const a = first(suggested), b = first(realName);
+    if (!a || !b)
+        return false;
+    if (a === b)
+        return true;
+    const [short, long] = a.length < b.length ? [a, b] : [b, a];
+    return short.length >= 4 && long.startsWith(short);
+}
 function gateInputsForLog(x) {
     const r = x || {};
     const g1 = r.gate1 || {}, rule = r.rule || {}, m = r.metrics || {}, ob = r.openingBar, coh = r.coherence;
@@ -1193,6 +1234,9 @@ module.exports = {
     pctAboveSma: pctAboveSma,
     pickBestRegime: pickBestRegime,
     rankTopicalArticles: rankTopicalArticles,
+    freshnessFromAge: freshnessFromAge,
+    parseSuggestedCompanies: parseSuggestedCompanies,
+    suggestedNameMatches: suggestedNameMatches,
     flatPriceConfidence: flatPriceConfidence,
     confidenceV2: confidenceV2,
     pulsePushBody: pulsePushBody,

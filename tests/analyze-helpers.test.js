@@ -826,3 +826,16 @@ test("suggestedNameMatches: right name on the wrong ticker is rejected", () => {
   assert.equal(ah.suggestedNameMatches("GE Vernova", "General Electric Co"), false);
   assert.equal(ah.suggestedNameMatches("Nike", null), false);
 });
+
+test('quoteIsStale: Finnhub quote frozen mid-session (Dec 22 MU case)', () => {
+  const close = Date.parse('2026-12-22T21:00:00Z');       // 4 PM ET
+  const mu    = Date.parse('2026-12-22T19:41:07Z');       // 2:41 PM ET
+  const night = Date.parse('2026-12-23T03:10:00Z');
+  assert.equal(ah.quoteIsStale(mu, night, false, close), true);
+  assert.equal(ah.quoteIsStale(close, night, false, close), false);                 // fresh close
+  assert.equal(ah.quoteIsStale(close - 4 * 60000, night, false, close), false);     // within 5 min
+  assert.equal(ah.quoteIsStale(null, night, false, close), false);                  // unknown time
+  const now = Date.parse('2026-12-22T19:00:00Z');
+  assert.equal(ah.quoteIsStale(now - 16 * 60000, now, true, close), true);          // in session, 16 min old
+  assert.equal(ah.quoteIsStale(now - 10 * 60000, now, true, close), false);
+});

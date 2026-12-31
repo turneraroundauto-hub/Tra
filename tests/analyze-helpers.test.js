@@ -839,3 +839,26 @@ test('quoteIsStale: Finnhub quote frozen mid-session (Dec 22 MU case)', () => {
   assert.equal(ah.quoteIsStale(now - 16 * 60000, now, true, close), true);          // in session, 16 min old
   assert.equal(ah.quoteIsStale(now - 10 * 60000, now, true, close), false);
 });
+
+// ─── Dec 31, 2026: a failed SEC check is never "clear" ───
+test("settlePreGate: failure is UNKNOWN, or the last real result, and retries soon", () => {
+  const day = 86400000, t0 = Date.parse("2026-12-30T15:00:00Z");
+  const fail = ah.preGateNotChecked();
+  assert.strictEqual(fail.status, "UNKNOWN");
+  const none = ah.settlePreGate(fail, null, t0);
+  assert.strictEqual(none.data.status, "UNKNOWN");
+  assert.strictEqual(ah.preGateCacheMs(none.data, day), ah.PRE_GATE_FAILED_RETRY_MS);
+  const red = { status: "RED", hardTrigger: true, categories: ["solvency"], note: "hard." };
+  const ok = ah.settlePreGate(red, none, t0);
+  assert.strictEqual(ah.preGateCacheMs(ok.data, day), day);
+  // Two failures in a row still show the last real result, noted once.
+  const f1 = ah.settlePreGate(fail, ok, t0 + day), f2 = ah.settlePreGate(fail, f1, t0 + day + 600000);
+  assert.strictEqual(f2.data.status, "RED");
+  assert.strictEqual(f2.data.hardTrigger, true);
+  assert.strictEqual(f2.data.note, "hard. (Last checked Dec 30; the SEC site isn't answering now.)");
+  assert.strictEqual(ah.preGateCacheMs(f2.data, day), ah.PRE_GATE_FAILED_RETRY_MS);
+  assert.strictEqual(ah.settlePreGate(fail, ok, t0 + 8 * day).data.status, "UNKNOWN");
+  const back = ah.settlePreGate({ status: "GREEN", hardTrigger: false, note: "x" }, f2, t0 + 2 * day);
+  assert.strictEqual(back.data.status, "GREEN");
+  assert.strictEqual(ah.longBracket("UPTREND", "UNKNOWN").filing, 0);
+});

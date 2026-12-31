@@ -120,6 +120,11 @@ function nextTradingDate(dateStr) {
   do { d.setUTCDate(d.getUTCDate() + 1); } while (!isTradingDate(d.toISOString().slice(0, 10)));
   return d.toISOString().slice(0, 10);
 }
+function prevTradingDate(dateStr) {
+  const d = new Date(`${dateStr}T12:00:00Z`);
+  do { d.setUTCDate(d.getUTCDate() - 1); } while (!isTradingDate(d.toISOString().slice(0, 10)));
+  return d.toISOString().slice(0, 10);
+}
 // { targetDate: "YYYY-MM-DD", dueAt: Date } -- dueAt is 20 minutes after
 // that session's close, so the daily bar is final before it's read.
 function horizonTargetFor(issuedAt, sessions) {
@@ -1040,8 +1045,10 @@ async function searchEdgarFilings(cik, keywords) {
     }
     return hits;
   } catch (e) {
+    // null = the search did not run. [] means it ran and found nothing.
+    // Returning [] here reported SEC outages as "clear" (Dec 31, 2026).
     console.error(`[PRE-GATE] searchEdgarFilings ${cik} FAILED:`, e.message);
-    return [];
+    return null;
   }
 }
 
@@ -1146,6 +1153,8 @@ async function logPreGateTrigger(symbol, category, hardOrSoft, filingAccession) 
 async function evaluatePreGate(symbol) {
   try {
     const cik = await getCik(symbol);
+    // No ticker map at all means SEC didn't answer, not that this symbol has no filings.
+    if (!cik && !tickerCikCache) throw new Error("SEC ticker map unavailable");
     if (!cik) {
       return {
         status: "GREEN", hardTrigger: false,
@@ -1169,12 +1178,17 @@ async function evaluatePreGate(symbol) {
     // once per ticker per 24h (preGateCache), so the extra throttled calls
     // are a modest, acceptable price for actually working.
     const matched = [];
+    let searchFailed = false;
     for (const [category, def] of Object.entries(PRE_GATE_TRIGGERS)) {
       const hits = await searchEdgarFilings(cik, def.keywords);
+      if (hits === null) { searchFailed = true; break; }
       for (const hit of hits) {
         matched.push({ category, hardOrSoft: def.hardOrSoft, accession: hit._id });
       }
     }
+    // A hard hit already found stands on its own. Anything less is an
+    // incomplete check, so it is reported as "not checked", never as clear.
+    if (searchFailed && !matched.some(m => m.hardOrSoft === "hard")) return ah.preGateNotChecked();
     if (!matched.length) {
       return { status: "GREEN", hardTrigger: false, note: "No solvency, dilution, or guidance-cut language found in recent SEC filings." };
     }
@@ -1203,7 +1217,7 @@ async function evaluatePreGate(symbol) {
     };
   } catch (e) {
     console.error(`evaluatePreGate ${symbol}:`, e.message);
-    return { status: "GREEN", hardTrigger: false, checkFailed: true, note: "Pre-Gate check failed — treating as pass-through, not blocking analysis." };
+    return ah.preGateNotChecked();
   }
 }
 
@@ -7070,8 +7084,8 @@ app.get("/ticker/:symbol", async (req, res) => {
         // A failed check (SEC down) is retried after minutes, not kept as a
         // pass for 24h (ah.preGateCacheMs, Oct 28, 2026).
         if (!preGateEntry || Date.now() - preGateEntry.time >= ah.preGateCacheMs(preGateEntry.data, PRE_GATE_REFRESH_MS)) {
-          const preGateData = await evaluatePreGate(symbol);
-          preGateEntry = { data: preGateData, time: Date.now() };
+          // SEC down: use the last real result until a re-check works.
+          preGateEntry = ah.settlePreGate(await evaluatePreGate(symbol), preGateEntry || null, Date.now());
           preGateCache.set(symbol, preGateEntry);
         }
         return preGateEntry.data;
@@ -7275,7 +7289,8 @@ async function catalystKey(symbol) {
     newsCache.set(symbol, e);
   }
   const pg = preGateCache.get(symbol)?.data;
-  return `${e.data?.headline || ""}|${pg?.status || ""}`;
+  // "Not checked" turning into "clear" is not news, so it must not charge for a fresh analysis.
+  return `${e.data?.headline || ""}|${pg?.status === "UNKNOWN" ? "GREEN" : (pg?.status || "")}`;
 }
 
 // Per-user verdict cache. Same candle -> reuse. After the 10:30 AM PT cutoff ->
@@ -7525,7 +7540,7 @@ app.post("/analyze", async (req, res) => {
   // Computed server-side once in /ticker/:symbol and passed through here
   // untouched — same pattern as Gate 0/1/5. Runs conceptually before Gate 0;
   // no corroboration required, can force DOWN on its own.
-  const preGateResult = preGateData || { status: "GREEN", hardTrigger: false, note: "Pre-Gate data unavailable — server enforcement failed, treat cautiously." };
+  const preGateResult = preGateData || ah.preGateNotChecked();
 
   // ── GATE 0 — PRE-DETERMINED ───────────────────────────────────────
   // gate0Status defaults to GREEN on missing data deliberately -- a fail-
@@ -7568,7 +7583,7 @@ app.post("/analyze", async (req, res) => {
     else res.status(status).json(body);
   };
   const gateMissing = {
-    pre_gate: !preGateData, g1_prewindow: !gate1Data,
+    pre_gate: preGateResult.status === "UNKNOWN", g1_prewindow: !gate1Data,
     g4_phase: !(metricsData && metricsData.rangePosition != null), g5_korea: !proxyRule,
   };
   if (streaming) {
@@ -8297,6 +8312,7 @@ Return only single-line minified JSON.
                 sector: newsData.basis === "sector" ? (newsData.sector || "market") : null }
             : null,
           filingCategories: Array.isArray(preGateResult.categories) ? preGateResult.categories : null,
+          filingsChecked: preGateResult.status !== "UNKNOWN",
           carryover: carryoverDecayLabel() && weeklyCarryoverData ? { mondayDate: weeklyCarryoverData.mondayDate, reactionPct: weeklyCarryoverData.reactionPct } : null,
         });
         // Shadow DAY trials: hand the runner the snapshot; write nothing.
@@ -8897,7 +8913,12 @@ async function shadowSymbolMove(symbol, asOf) {
     const start = new Date(end); start.setUTCDate(start.getUTCDate() - 10);
     const d = await alpacaGet(`/v2/stocks/${encodeURIComponent(symbol)}/bars?timeframe=1Day&start=${start.toISOString().slice(0, 10)}&end=${end.toISOString().slice(0, 10)}&limit=20&feed=iex&adjustment=split`);
     const daily = (d.bars || []).filter(b => String(b.t).slice(0, 10) < date);
-    prevClose = daily.length ? daily[daily.length - 1].c : null;
+    // Must be the last trading day's own bar. Alpaca treats a date-only end as
+    // inclusive (checked Dec 31, 2026 against Robinhood closes), but a missing
+    // bar would otherwise measure from two sessions back without a trace.
+    const want = prevTradingDate(date), last = daily[daily.length - 1];
+    if (last && String(last.t).slice(0, 10) === want) prevClose = last.c;
+    else console.log(`[SHADOW] prior close ${symbol}: no ${want} bar (newest ${last ? String(last.t).slice(0, 10) : "none"}), left blank`);
   } catch (e) { console.error(`[SHADOW] prior close ${symbol}:`, e.message); }
   const out = { bars: (bars || []).filter(b => Date.parse(b.t) + 15 * 60000 <= asOfMs), move: st.moveAt(bars, prevClose, asOfMs, openMs) };
   // Only a complete read is worth keeping: a gap is tried again for the next ticker.
@@ -9233,6 +9254,39 @@ async function maybeRunOvernightProbe() {
   }
 }
 setInterval(() => { maybeRunOvernightProbe().catch(e => console.error("[OVERNIGHT PROBE]:", e.message)); }, 5 * 60 * 1000);
+
+// ─── FULL-MARKET BAR PROBE (Dec 31, 2026; record only, temporary) ────
+// Can the free Alpaca plan read all-exchange (feed=sip) bars once they are
+// 15+ minutes old? One pass 45 s after boot: today's 15-min bars, IEX vs all
+// exchanges, for SPY and the thin shadow names. Logs [SIP PROBE]; changes
+// nothing. Remove once answered.
+async function runSipProbe() {
+  const creds = alpacaKeys();
+  if (!creds) return;
+  const now = Date.now(), start = ah.sessionOpenIso(etDateStr(new Date(now)));
+  if (now - Date.parse(start) < 35 * 60 * 1000) return;
+  const ask = async (label, feed, ageSec) => {
+    const end = new Date(now - ageSec * 1000).toISOString();
+    try {
+      await alpacaThrottle();
+      const res = await fetchWithTimeout(`https://data.alpaca.markets/v2/stocks/bars?symbols=SPY,SMHX,SDGR,IMVT,VCYT&timeframe=15Min&start=${encodeURIComponent(start)}&end=${encodeURIComponent(end)}&limit=1000&feed=${feed}`, {
+        headers: { "APCA-API-KEY-ID": creds.key, "APCA-API-SECRET-KEY": creds.secret },
+      }, 8000);
+      const text = await res.text();
+      if (!res.ok) { console.log(`[SIP PROBE] ${label}: HTTP ${res.status} ${text.slice(0, 200)}`); return; }
+      const bars = JSON.parse(text).bars || {};
+      console.log(`[SIP PROBE] ${label} end=${end}: HTTP 200 ` + Object.keys(bars).map(k => {
+        const b = bars[k];
+        return `${k} n=${b.length} last=${b[b.length - 1].t.slice(11, 16)} first3=${b.slice(0, 3).map(x => `${x.t.slice(11, 16)} o${x.o} c${x.c} v${x.v}`).join(", ")}`;
+      }).join(" | "));
+    } catch (e) { console.log(`[SIP PROBE] ${label}: error ${e.message}`); }
+  };
+  await ask("iex 16min old", "iex", 960);
+  await ask("sip 16min old", "sip", 960);
+  await ask("sip 15min05s old", "sip", 905);
+  await ask("sip 10min old", "sip", 600);
+}
+setTimeout(() => { runSipProbe().catch(e => console.log("[SIP PROBE]:", e.message)); }, 45 * 1000);
 
 // ─── FINNHUB STREAM PROBE (Dec 22, 2026; record only) ───────────────
 // Question: does Finnhub's free WebSocket trade stream carry after-hours

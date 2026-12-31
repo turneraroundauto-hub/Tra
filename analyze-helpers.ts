@@ -303,6 +303,22 @@ const PRE_GATE_FAILED_RETRY_MS = 10 * 60 * 1000;
 function preGateCacheMs(result: any, normalMs: number): number {
   return result && result.checkFailed ? PRE_GATE_FAILED_RETRY_MS : normalMs;
 }
+// Dec 31, 2026: SEC's search answered HTTP 500 for 12 minutes and ten tickers
+// were shown "clear" without being checked. A failed check is now UNKNOWN
+// ("not checked"): it never counts as clear and never counts against a stock.
+const PRE_GATE_LAST_GOOD_MAX_MS = 7 * 24 * 60 * 60 * 1000;
+function preGateNotChecked(): any {
+  return { status: "UNKNOWN", hardTrigger: false, checkFailed: true, note: "SEC filings not checked: the SEC site didn't answer. It will be tried again in about 10 minutes." };
+}
+// Cache entry after a check. On a failure the last real result (up to 7 days
+// old) stands in, says so, and still counts as failed so it is retried soon.
+function settlePreGate(fresh: any, prev: any, nowMs: number): { data: any; time: number; good: any } {
+  if (fresh && !fresh.checkFailed) return { data: fresh, time: nowMs, good: { data: fresh, time: nowMs } };
+  const good = prev && prev.good && nowMs - prev.good.time <= PRE_GATE_LAST_GOOD_MAX_MS ? prev.good : null;
+  if (!good) return { data: fresh, time: nowMs, good: null };
+  const day = new Date(good.time).toLocaleDateString("en-US", { timeZone: "America/New_York", month: "short", day: "numeric" });
+  return { data: { ...good.data, checkFailed: true, note: `${good.data.note} (Last checked ${day}; the SEC site isn't answering now.)` }, time: nowMs, good: good };
+}
 
 // Confidence v2 -- SHADOW ONLY (Oct 28, 2026). Live confidence on a "clean"
 // call is still the model's own rubric ("LOW: any YELLOW in critical
@@ -1055,6 +1071,7 @@ type BlindFacts = {
   change14?: number | null; change60?: number | null;
   news?: { headline: string; ageLabel?: string | null; via?: string | null; sector?: string | null } | null;
   filingCategories?: string[] | null;
+  filingsChecked?: boolean;
   carryover?: { mondayDate?: string; reactionPct?: number } | null;
 };
 
@@ -1071,7 +1088,7 @@ function blindReadMessage(f: BlindFacts): string {
     news = `Latest news (${f.news.ageLabel || 'recent'}): "${f.news.headline}"${about}`;
   }
   const filings = f.filingCategories && f.filingCategories.length
-    ? `Recent SEC filings mention: ${f.filingCategories.join(', ')}.` : 'Recent SEC filings: nothing notable found.';
+    ? `Recent SEC filings mention: ${f.filingCategories.join(', ')}.` : f.filingsChecked === false ? 'Recent SEC filings: could not be checked.' : 'Recent SEC filings: nothing notable found.';
   const carry = f.carryover && typeof f.carryover.reactionPct === 'number'
     ? `Monday ${f.carryover.mondayDate || ''} reaction to the prior Friday: ${f.carryover.reactionPct > 0 ? '+' : ''}${f.carryover.reactionPct}%.` : '';
   return [
@@ -1214,6 +1231,8 @@ module.exports = {
   pulsePushBody: pulsePushBody,
   livePriceFromSnapshot: livePriceFromSnapshot,
   preGateCacheMs: preGateCacheMs,
+  preGateNotChecked: preGateNotChecked,
+  settlePreGate: settlePreGate,
   PRE_GATE_FAILED_RETRY_MS: PRE_GATE_FAILED_RETRY_MS,
   sameSessionFlatScale: sameSessionFlatScale,
   computeGate0: computeGate0,

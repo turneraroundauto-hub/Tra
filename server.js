@@ -8879,6 +8879,77 @@ function shadowPattern(market, inputs) {
     proxy: Array.isArray(g2.proxy_symbols) && g2.proxy_symbols.length ? g2.proxy_symbols.join("+") : null,
   };
 }
+// ── S-4: the DAY-only prompt (Dec 30, 2026, Mr. T approved) ──
+// Same-day facts, all measured at the DAY read's own moment (asOf) from the
+// same IEX bars, then one short AI call. Shadow only: called from
+// shadowAnalyzeOne, never from /analyze.
+const shadowMoveCache = new Map(); // `${symbol}|${asOf}` -> { bars, move }
+async function shadowSymbolMove(symbol, asOf) {
+  const key = `${symbol}|${asOf}`;
+  if (shadowMoveCache.has(key)) return shadowMoveCache.get(key);
+  const asOfMs = Date.parse(asOf);
+  const { date, minutes } = etClock(asOf);
+  const openMs = asOfMs - (minutes - (9 * 60 + 30)) * 60000;
+  const bars = await fetchSessionBars(symbol, new Date(openMs).toISOString(), asOf);
+  let prevClose = null;
+  try {
+    const end = new Date(`${date}T12:00:00Z`); end.setUTCDate(end.getUTCDate() - 1);
+    const start = new Date(end); start.setUTCDate(start.getUTCDate() - 10);
+    const d = await alpacaGet(`/v2/stocks/${encodeURIComponent(symbol)}/bars?timeframe=1Day&start=${start.toISOString().slice(0, 10)}&end=${end.toISOString().slice(0, 10)}&limit=20&feed=iex&adjustment=split`);
+    const daily = (d.bars || []).filter(b => String(b.t).slice(0, 10) < date);
+    prevClose = daily.length ? daily[daily.length - 1].c : null;
+  } catch (e) { console.error(`[SHADOW] prior close ${symbol}:`, e.message); }
+  const out = { bars: (bars || []).filter(b => Date.parse(b.t) + 15 * 60000 <= asOfMs), move: st.moveAt(bars, prevClose, asOfMs, openMs) };
+  // Only a complete read is worth keeping: a gap is tried again for the next ticker.
+  if (out.move.sinceOpen !== null && out.move.sincePrev !== null) {
+    if (shadowMoveCache.size > 500) shadowMoveCache.clear();
+    shadowMoveCache.set(key, out);
+  }
+  return out;
+}
+async function shadowDayFacts(T, td, asOf, entry) {
+  const { date, minutes } = etClock(asOf);
+  // BTC has no stock bars; IBIT (spot-bitcoin ETF) stands in on the same feed and clock.
+  const proxies = ((td.proxyRule && td.proxyRule.proxy && td.proxyRule.proxy.symbols) || [])
+    .map(x => (/^BTC/i.test(x) ? "IBIT" : String(x).toUpperCase())).filter(x => x !== T);
+  const stock = await shadowSymbolMove(T, asOf);
+  const spy = await shadowSymbolMove("SPY", asOf), qqq = await shadowSymbolMove("QQQ", asOf);
+  const sector = [];
+  for (const x of proxies) sector.push((await shadowSymbolMove(x, asOf)).move);
+  const normal = await fetchNormalDailyMovePct(T, date);
+  return {
+    ticker: T, price: entry,
+    timeET: `${Math.floor(minutes / 60)}:${String(minutes % 60).padStart(2, "0")}`,
+    minutesLeft: sessionCloseMinFor(date) - minutes,
+    // The exact band the grader calls a right FLAT: half the normal move, scaled to the time left.
+    flatRangePct: normal == null ? null : Math.max(0.1, 0.5 * normal * flatScaleFor(asOf, 0, GRADE_WINDOWS.day.flatScale)),
+    stock: stock.move, sector: st.averageMoves(sector), sectorLabel: proxies.length ? proxies.join(" + ") : null,
+    spy: spy.move, qqq: qqq.move,
+    bars: stock.bars.map(b => (b.c - b.o) / b.o * 100),
+    news: st.dayNewsLine(td.news, MAX_NEWS_AGE_HOURS),
+  };
+}
+async function runDayRead(apiKey, facts) {
+  if (!apiKey) return null;
+  try {
+    const r = await fetchWithTimeout("https://api.anthropic.com/v1/messages", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-api-key": apiKey, "anthropic-version": "2023-06-01" },
+      body: JSON.stringify({
+        model: CLAUDE_MODEL_ANALYZE, max_tokens: 200, temperature: 0,
+        system: st.DAY_SYSTEM_PROMPT,
+        messages: [{ role: "user", content: st.dayPromptMessage(facts) }],
+      }),
+    }, 20000);
+    if (!r.ok) { console.error(`[SHADOW] day read ${facts.ticker}: Anthropic ${r.status}`); return null; }
+    const data = await r.json();
+    logClaudeUsage(`day ${facts.ticker}`, data.usage);
+    const text = data.content?.[0]?.text || "";
+    const call = ah.parseBlindRead(text);
+    if (!call) console.error(`[SHADOW] day read ${facts.ticker}: unusable reply: ${text.slice(0, 200)}`);
+    return call;
+  } catch (e) { console.error(`[SHADOW] day read ${facts.ticker}:`, e.message); return null; }
+}
 // One ticker: real analysis in shadow, then every trial from that snapshot.
 async function shadowAnalyzeOne(T, market) {
   const tk = await shadowLoopback(`/ticker/${encodeURIComponent(T)}`);
@@ -8895,6 +8966,13 @@ async function shadowAnalyzeOne(T, market) {
   const res = an.data, sh = res.shadow, win = res.window || {};
   if (win.state !== "RESOLVED" || !win.day || !(win.dayEntryPrice > 0)) return { error: `no DAY read (${win.state || "no window"})`, retry: true };
   const g3 = win.gate3 && win.gate3.status;
+  // S-4. A failure here leaves both new trials null; the other trials still record.
+  let dayFacts = null, dayAi = null;
+  try {
+    dayFacts = await shadowDayFacts(T, td, win.asOf, win.dayEntryPrice);
+    // No clean number for the stock itself -> no call, never a guess.
+    if (dayFacts.stock.sinceOpen !== null) dayAi = await runDayRead(process.env.ANTHROPIC_API_KEY, dayFacts);
+  } catch (e) { console.error(`[SHADOW] day facts ${T}:`, e.message); }
   const snapshot = {
     liveDay: { verdict: win.day.verdict, sizing: win.day.sizing },
     liveLong: res.verdict ? { verdict: res.verdict, sizing: res.sizing || "NONE" } : null,
@@ -8910,10 +8988,12 @@ async function shadowAnalyzeOne(T, market) {
     deltaLean: sh.inputs && sh.inputs.options && typeof sh.inputs.options.deltaLean === "number" ? sh.inputs.options.deltaLean : null,
     pctAbove50: sh.inputs && sh.inputs.g4 && typeof sh.inputs.g4.pct_above_50d === "number" ? sh.inputs.g4.pct_above_50d : null,
     g5Status: res.gates && res.gates.g5_korea ? res.gates.g5_korea.status : null,
+    dayFacts, dayAi: dayAi ? { verdict: dayAi.verdict, sizing: dayAi.sizing } : null,
   };
   return {
     snapshot: Object.assign({}, snapshot, { override: sh.override || null, aiAfterRules: sh.aiAfterRules,
       blind_reason: sh.aiBlind ? sh.aiBlind.reason || null : null, blind_version: sh.aiBlind ? sh.aiBlind.version || null : null,
+      day_reason: dayAi ? dayAi.reason || null : null, day_version: dayAi ? st.DAY_PROMPT_VERSION : null,
       long: { verdict: res.verdict, sizing: res.sizing }, gates: ah.gatesForLog(res.gates || {}, { g3Read: true }),
       g3_note: win.gate3 ? win.gate3.note : null, day_note: win.day.note || null }),
     trials: st.computeTrials(snapshot), readAt: win.asOf, entry: win.dayEntryPrice,
@@ -9052,6 +9132,7 @@ async function gradeShadowLong() {
     }
     const r5 = (c5 - entry) / entry * 100, r14 = (c14 - entry) / entry * 100;
     const calls = Object.assign({}, row.trials || {});
+    for (const name of st.DAY_ONLY_TRIALS) delete calls[name]; // asked about today only
     if (!calls.live_long && row.long && row.long.verdict) calls.live_long = { verdict: row.long.verdict, sizing: row.long.sizing };
     const needsBand = Object.values(calls).some(c => c && c.verdict !== "UP" && c.verdict !== "DOWN");
     const normal = needsBand ? await fetchNormalDailyMovePct(row.ticker, row.run_date) : null;
